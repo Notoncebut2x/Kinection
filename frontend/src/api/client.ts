@@ -5,7 +5,7 @@ import type {
   DeleteUploadResponse,
   JobRow,
 } from '@/types/api'
-import type { GeoJsonFeatureCollection, Report } from '@/types/report'
+import type { Report } from '@/types/report'
 import { getJobToken } from '@/lib/jobToken'
 
 const API_BASE_URL: string =
@@ -83,14 +83,6 @@ export const api = {
     return request<Report>(`/jobs/${jobId}/results/report.json`, {
       headers: jobAuth(jobId),
     })
-  },
-
-  /** GET /jobs/:id/results/map_data.geojson (only when status === 'complete'). */
-  getMapData(jobId: string): Promise<GeoJsonFeatureCollection> {
-    return request<GeoJsonFeatureCollection>(
-      `/jobs/${jobId}/results/map_data.geojson`,
-      { headers: jobAuth(jobId) },
-    )
   },
 
   /** DELETE /jobs/:id/upload — user-triggered immediate deletion. */

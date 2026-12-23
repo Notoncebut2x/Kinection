@@ -35,3 +35,28 @@
       Helvetica, Arial, sans-serif;
   }
 }
+
+/* Report map: desaturate the OSM basemap so the data layers carry the colour. */
+.kin-map .leaflet-tile-pane {
+  filter: grayscale(1) brightness(1.06) contrast(0.92);
+}
+.kin-map .leaflet-popup-content {
+  margin: 10px 12px;
+  font-family: inherit;
+}
+.kin-map .leaflet-tooltip {
+  font-family: inherit;
+  border-radius: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

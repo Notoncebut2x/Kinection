@@ -1,126 +1,201 @@
-import { useEffect, useMemo } from 'react'
-import { CircleMarker, MapContainer, Popup, TileLayer, useMap } from 'react-leaflet'
+import { useEffect, useMemo, useState } from 'react'
+import { CircleMarker, MapContainer, Popup, TileLayer, Tooltip as LeafletTooltip, useMap } from 'react-leaflet'
 import { latLngBounds } from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import type { GeoJsonFeatureCollection } from '@/types/report'
+import type { Report } from '@/types/report'
+import { ERAS, INK, SLOT, inEra, parseDisplayYear, prettyPopulation, yearFromBp, type EraId } from '@/lib/viz'
+import { ChartCard, DataTable, LegendItem } from '@/components/viz/primitives'
+import { PaperLink } from '@/components/report/Matches'
+import { cn } from '@/lib/utils'
 
-type MatchType = 'autosomal' | 'y_tmrca' | 'mt_tmrca'
+type Layer = 'individual' | 'population' | 'lineage'
 
-const LAYERS: Record<MatchType, { label: string; color: string }> = {
-  autosomal: { label: 'Genome-wide match (ASD)', color: '#2a6fdb' },
-  y_tmrca: { label: 'Paternal lineage (Y TMRCA)', color: '#d9622b' },
-  mt_tmrca: { label: 'Maternal lineage (mt TMRCA)', color: '#1d9a6c' },
+// Three layers = the three slots validated all-pairs for maps.
+const LAYERS: Record<Layer, { label: string; color: string; radius: number }> = {
+  individual: { label: 'Closest individuals', color: SLOT.blue, radius: 6 },
+  population: { label: 'Closest populations', color: SLOT.orange, radius: 8 },
+  lineage: { label: 'Share your Y or mt lineage', color: SLOT.aqua, radius: 6 },
 }
 
-interface Point {
+interface Pt {
   key: string
+  layer: Layer
   lat: number
   lon: number
-  type: MatchType
-  props: Record<string, unknown>
+  year: number | null
+  title: string
+  date: string
+  place: string
+  detail: string
+  report: Report['top_individual_matches'][number] | null
 }
 
-function toPoints(geojson: GeoJsonFeatureCollection | null): Point[] {
-  if (!geojson) return []
-  const out: Point[] = []
-  geojson.features.forEach((f, i) => {
-    const coords = f.geometry?.coordinates
-    const type = f.properties?.match_type as MatchType
-    if (!Array.isArray(coords) || coords.length < 2 || !(type in LAYERS)) return
-    const [lon, lat] = coords as [number, number]
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return
-    out.push({ key: `${type}-${f.properties.genetic_id ?? i}-${i}`, lat, lon, type, props: f.properties })
+function buildPoints(r: Report): Pt[] {
+  const ok = (lat: unknown, lon: unknown) => typeof lat === 'number' && typeof lon === 'number' && Number.isFinite(lat) && Number.isFinite(lon)
+  const out: Pt[] = []
+  r.top_individual_matches.forEach((m) => {
+    if (!ok(m.lat, m.lon)) return
+    out.push({
+      key: `i-${m.genetic_id}`, layer: 'individual', lat: m.lat, lon: m.lon, year: yearFromBp(m.date_bp),
+      title: prettyPopulation(m.population), date: m.date_display, place: [m.locality, m.political_entity].filter(Boolean).join(', '),
+      detail: `#${m.rank} closest individual · ${m.genetic_id} · distance ${m.asd.toFixed(4)}`, report: m,
+    })
+  })
+  r.top_population_matches.forEach((p) => {
+    if (!ok(p.lat, p.lon)) return
+    out.push({
+      key: `p-${p.population}`, layer: 'population', lat: p.lat, lon: p.lon, year: parseDisplayYear(p.date_display),
+      title: prettyPopulation(p.population), date: p.date_display, place: p.political_entity,
+      detail: `#${p.rank} closest population · ${p.n_individuals} ${p.n_individuals === 1 ? 'genome' : 'genomes'} · mean distance ${p.mean_distance.toFixed(4)}`, report: null,
+    })
+  })
+  r.haplogroup_matches.forEach((h) => {
+    if (!ok(h.lat, h.lon)) return
+    const hg = [h.ancient_y_haplogroup && `Y ${h.ancient_y_haplogroup}`, h.ancient_mt_haplogroup && `mt ${h.ancient_mt_haplogroup}`].filter(Boolean).join(' · ')
+    out.push({
+      key: `h-${h.genetic_id}`, layer: 'lineage', lat: h.lat, lon: h.lon, year: yearFromBp(h.date_bp),
+      title: prettyPopulation(h.population), date: h.date_display, place: [h.locality, h.political_entity].filter(Boolean).join(', '),
+      detail: `${h.genetic_id} · ${hg}`, report: null,
+    })
   })
   return out
 }
 
-function FitBounds({ points }: { points: Point[] }) {
+/** Frame the closest matches; far-flung lineage sharers stay reachable by panning. */
+function fitTo(points: Pt[]): Pt[] {
+  const core = points.filter((p) => p.layer !== 'lineage')
+  return core.length >= 3 ? core : points
+}
+
+function FitBounds({ points }: { points: Pt[] }) {
   const map = useMap()
+  const sig = points.map((p) => p.key).join('|')
   useEffect(() => {
     if (points.length === 0) return
-    const bounds = latLngBounds(points.map((p) => [p.lat, p.lon] as [number, number]))
-    map.fitBounds(bounds, { padding: [24, 24], maxZoom: 6 })
-  }, [map, points])
+    map.fitBounds(latLngBounds(points.map((p) => [p.lat, p.lon] as [number, number])), { padding: [32, 32], maxZoom: 6 })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [map, sig])
   return null
 }
 
-function fmt(v: unknown, digits = 0): string {
-  return typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString(undefined, { maximumFractionDigits: digits }) : '—'
-}
-
-function PopupBody({ p }: { p: Point }) {
-  const s = (k: string) => (p.props[k] == null || p.props[k] === '' ? '—' : String(p.props[k]))
+function Chip({ active, onClick, children, swatch }: { active: boolean; onClick: () => void; children: React.ReactNode; swatch?: string }) {
   return (
-    <div className="space-y-0.5 text-xs">
-      <div className="font-semibold">{s('population')}</div>
-      <div>
-        {s('genetic_id')} · {s('date_display')}
-      </div>
-      <div className="text-muted-foreground">{s('locality')}</div>
-      {p.type === 'autosomal' ? (
-        <div>
-          ASD {fmt(p.props.asd_distance, 4)} · rank {s('rank')} · {fmt(p.props.snps_compared)} SNPs
-        </div>
-      ) : (
-        <div>
-          {p.type === 'y_tmrca' ? `Y ${s('ancient_y_haplogroup')}` : `mt ${s('ancient_mt_haplogroup')}`} · TMRCA ≈{' '}
-          {fmt(p.props.tmrca_yr)} y (95% CI {fmt(p.props.tmrca_lo_95)}–{fmt(p.props.tmrca_hi_95)})
-        </div>
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+        active ? 'border-slate-900 bg-slate-900 text-white' : 'bg-white text-[#444] hover:bg-slate-100',
       )}
-    </div>
+    >
+      {swatch ? <span className="inline-block h-2.5 w-2.5 rounded-full ring-2 ring-white" style={{ background: swatch }} /> : null}
+      {children}
+    </button>
   )
 }
 
-export function MatchMap({ geojson }: { geojson: GeoJsonFeatureCollection | null }) {
-  const points = useMemo(() => toPoints(geojson), [geojson])
-  const present = (Object.keys(LAYERS) as MatchType[]).filter((t) => points.some((p) => p.type === t))
+export function MatchMap({ report, id }: { report: Report; id?: string }) {
+  const all = useMemo(() => buildPoints(report), [report])
+  const [layers, setLayers] = useState<Record<Layer, boolean>>({ individual: true, population: true, lineage: true })
+  const [era, setEra] = useState<EraId>('all')
+  const present = (Object.keys(LAYERS) as Layer[]).filter((l) => all.some((p) => p.layer === l))
+  const shown = all.filter((p) => layers[p.layer] && inEra(p.year, era))
+  // Draw larger population markers underneath individuals.
+  const ordered = [...shown].sort((a, b) => LAYERS[b.layer].radius - LAYERS[a.layer].radius)
+
+  if (all.length === 0) {
+    return (
+      <ChartCard id={id} title="Where your matches lived" subtitle="No match locations are available for this report.">
+        <span />
+      </ChartCard>
+    )
+  }
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Where your closest ancient matches lived</CardTitle>
-        <p className="text-sm text-muted-foreground">
-          {points.length > 0
-            ? `${points.length} ancient samples with known coordinates. Click a point for details.`
-            : 'No match locations are available for this report.'}
-        </p>
-      </CardHeader>
-      <CardContent>
-        {points.length > 0 ? (
-          <>
-            <div className="h-96 w-full overflow-hidden rounded-md border">
-              <MapContainer center={[45, 20]} zoom={3} className="h-full w-full" scrollWheelZoom={false}>
-                <TileLayer
-                  attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                  url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                />
-                <FitBounds points={points} />
-                {points.map((p) => (
-                  <CircleMarker
-                    key={p.key}
-                    center={[p.lat, p.lon]}
-                    radius={p.type === 'autosomal' ? 6 : 8}
-                    pathOptions={{ color: '#ffffff', weight: 1.5, fillColor: LAYERS[p.type].color, fillOpacity: 0.85 }}
-                  >
-                    <Popup>
-                      <PopupBody p={p} />
-                    </Popup>
-                  </CircleMarker>
-                ))}
-              </MapContainer>
-            </div>
-            <ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground">
-              {present.map((t) => (
-                <li key={t} className="flex items-center gap-1.5">
-                  <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: LAYERS[t].color }} />
-                  {LAYERS[t].label}
-                </li>
-              ))}
-            </ul>
-          </>
+    <ChartCard
+      id={id}
+      title="Where your matches lived"
+      subtitle={`${all.length} ancient individuals and populations with known locations. Filter by layer or period; click a point for details.`}
+      table={
+        <DataTable
+          columns={[
+            { key: 'layer', label: 'Layer' },
+            { key: 'title', label: 'Population' },
+            { key: 'date', label: 'Date' },
+            { key: 'place', label: 'Place' },
+            { key: 'detail', label: 'Detail' },
+          ]}
+          rows={shown.map((p) => ({ layer: LAYERS[p.layer].label, title: p.title, date: p.date, place: p.place, detail: p.detail }))}
+        />
+      }
+    >
+      <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2" role="toolbar" aria-label="Map filters">
+        <div className="flex flex-wrap gap-1.5">
+          {present.map((l) => (
+            <Chip key={l} active={layers[l]} swatch={LAYERS[l].color} onClick={() => setLayers((s) => ({ ...s, [l]: !s[l] }))}>
+              {LAYERS[l].label}
+            </Chip>
+          ))}
+        </div>
+        <span className="hidden h-5 w-px bg-slate-200 sm:block" aria-hidden />
+        <div className="flex flex-wrap gap-1.5">
+          {ERAS.map((e) => (
+            <Chip key={e.id} active={era === e.id} onClick={() => setEra(e.id)}>
+              {e.label}
+            </Chip>
+          ))}
+        </div>
+      </div>
+
+      <div className="relative h-[28rem] w-full overflow-hidden rounded-lg border">
+        <MapContainer center={[50, 15]} zoom={4} className="kin-map h-full w-full" scrollWheelZoom={false} worldCopyJump>
+          <TileLayer
+            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+          />
+          <FitBounds points={fitTo(shown.length ? shown : all)} />
+          {ordered.map((p) => (
+            <CircleMarker
+              key={p.key}
+              center={[p.lat, p.lon]}
+              radius={LAYERS[p.layer].radius}
+              pathOptions={{ color: INK.surface, weight: 2, fillColor: LAYERS[p.layer].color, fillOpacity: 0.95 }}
+            >
+              <LeafletTooltip direction="top" offset={[0, -6]}>
+                <span className="text-xs font-semibold">{p.title}</span> <span className="text-xs">· {p.date}</span>
+              </LeafletTooltip>
+              <Popup>
+                <div className="min-w-[200px] space-y-1 text-xs">
+                  <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-[#666666]">
+                    <span className="inline-block h-2 w-2 rounded-full" style={{ background: LAYERS[p.layer].color }} />
+                    {LAYERS[p.layer].label}
+                  </div>
+                  <div className="text-sm font-semibold text-[#191919]">{p.title}</div>
+                  <div>{p.date}</div>
+                  <div className="text-[#666666]">{p.place}</div>
+                  <div>{p.detail}</div>
+                  {p.report?.publication ? (
+                    <div className="pt-1">
+                      <PaperLink pub={p.report.publication} />
+                    </div>
+                  ) : null}
+                </div>
+              </Popup>
+            </CircleMarker>
+          ))}
+        </MapContainer>
+        {shown.length === 0 ? (
+          <div className="pointer-events-none absolute inset-0 z-[500] flex items-center justify-center">
+            <p className="rounded-md bg-white/95 px-3 py-2 text-sm text-[#444] shadow">No matches in this period.</p>
+          </div>
         ) : null}
-      </CardContent>
-    </Card>
+      </div>
+      <ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-[#666666]">
+        {present.map((l) => (
+          <LegendItem key={l} color={LAYERS[l].color} label={`${LAYERS[l].label} (${shown.filter((p) => p.layer === l).length})`} />
+        ))}
+      </ul>
+    </ChartCard>
   )
 }
