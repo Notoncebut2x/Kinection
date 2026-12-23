@@ -16,23 +16,43 @@ The current AADR version and file paths are loaded from
 Accessing `r2_client.GENO_KEY` (etc.) reads that manifest on first use and
 caches it for the process lifetime — restart the daemon to pick up a new
 AADR release.
+
+The small AADR metadata files (.ind/.snp/.anno, ~100 MB together) are
+downloaded once per AADR version into AADR_CACHE_DIR (default
+data/cache/aadr/<version>/, gitignored) by `cached_dataset_file()` and reused
+by every pipeline step and every job. The large .geno is never downloaded —
+it is streamed with range requests (utils.r2_geno).
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
+import time
 from functools import lru_cache
 from pathlib import Path
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import (
+    ConnectionClosedError,
+    EndpointConnectionError,
+    IncompleteReadError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+)
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Bucket and fixed paths
 # ---------------------------------------------------------------------------
 
 R2_BUCKET = os.environ.get('R2_BUCKET', 'kinection')
+
+ROOT = Path(__file__).resolve().parents[2]
+AADR_CACHE_DIR = Path(os.environ.get('AADR_CACHE_DIR', ROOT / 'data' / 'cache' / 'aadr'))
 
 # Manifest written by update_aadr.py — tracks the currently uploaded AADR version
 VERSION_MANIFEST_KEY = 'dataset/current_version.json'
@@ -67,14 +87,24 @@ def output_key(job_id: str, filename: str) -> str:
 # Client factory
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=1)
 def get_r2_client():
-    """Return a boto3 S3 client pointed at Cloudflare R2."""
+    """Return a boto3 S3 client pointed at Cloudflare R2.
+
+    Cached: building a boto3 client costs tens of milliseconds (it loads the
+    service model), and the GENO readers issue hundreds of range requests per
+    step. Clients are thread-safe, so one per process is enough."""
     return boto3.client(
         's3',
         endpoint_url=os.environ['R2_ENDPOINT_URL'],
         aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
         aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'],
-        config=Config(signature_version='s3v4'),
+        config=Config(
+            signature_version='s3v4',
+            retries={'max_attempts': 8, 'mode': 'adaptive'},
+            connect_timeout=20,
+            read_timeout=120,
+        ),
         region_name='auto',
     )
 
@@ -83,12 +113,39 @@ def get_r2_client():
 # I/O helpers
 # ---------------------------------------------------------------------------
 
+# botocore retries the request itself but not a connection that drops while
+# the body is streaming; one such reset used to abort a ~40-minute job.
+_BODY_READ_ATTEMPTS = 6
+
+
 def get_object_bytes(key: str, byte_range: tuple[int, int] | None = None) -> bytes:
-    """Download an R2 object (or a byte range of it) into memory."""
+    """Download an R2 object (or a byte range of it) into memory.
+
+    Retries with exponential backoff if the connection breaks mid-body, and
+    checks that a ranged read returned the full range."""
     kwargs: dict = {'Bucket': R2_BUCKET, 'Key': key}
+    expected = None
     if byte_range is not None:
         kwargs['Range'] = f'bytes={byte_range[0]}-{byte_range[1]}'
-    return get_r2_client().get_object(**kwargs)['Body'].read()
+        expected = byte_range[1] - byte_range[0] + 1
+    for attempt in range(1, _BODY_READ_ATTEMPTS + 1):
+        try:
+            data = get_r2_client().get_object(**kwargs)['Body'].read()
+            if expected is not None and len(data) != expected:
+                # Short read past EOF is legitimate only at the end of the object.
+                head_len = get_r2_client().head_object(Bucket=R2_BUCKET, Key=key)['ContentLength']
+                if len(data) != min(expected, head_len - byte_range[0]):
+                    raise IOError(f'short read: got {len(data)} of {expected} bytes')
+            return data
+        except (ResponseStreamingError, IncompleteReadError, ReadTimeoutError,
+                ConnectionClosedError, EndpointConnectionError, IOError) as e:
+            if attempt == _BODY_READ_ATTEMPTS:
+                raise
+            delay = min(30.0, 2.0 ** attempt)
+            log.warning('R2 read of %s failed (%s); retry %d/%d in %.0fs',
+                        key, type(e).__name__, attempt, _BODY_READ_ATTEMPTS - 1, delay)
+            time.sleep(delay)
+    raise AssertionError('unreachable')
 
 
 def get_object_text(key: str) -> str:
@@ -132,6 +189,34 @@ def download_to_named_temp(key: str, filename: str) -> Path:
     d = Path(tempfile.mkdtemp(prefix='kinection_'))
     dest = d / filename
     get_r2_client().download_file(R2_BUCKET, key, str(dest))
+    return dest
+
+
+def cached_dataset_file(kind: str) -> Path:
+    """
+    Return a local path to an AADR metadata file ('ind', 'snp' or 'anno') for
+    the current dataset version, downloading it only if the cached copy is
+    missing or its size no longer matches R2.
+
+    Downloads go to a temp name and are atomically renamed, so a crashed or
+    concurrent download never leaves a truncated file in the cache.
+    """
+    if kind not in ('ind', 'snp', 'anno'):
+        raise ValueError(f"cached_dataset_file: unsupported kind {kind!r}")
+    keys = get_dataset_keys()
+    key = keys[kind]
+    dest = AADR_CACHE_DIR / keys['version'] / Path(key).name
+    client = get_r2_client()
+    remote_size = client.head_object(Bucket=R2_BUCKET, Key=key)['ContentLength']
+    if dest.exists() and dest.stat().st_size == remote_size:
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f'{dest.name}.part-{os.getpid()}')
+    try:
+        client.download_file(R2_BUCKET, key, str(tmp))
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
     return dest
 
 

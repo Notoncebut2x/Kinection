@@ -4,21 +4,15 @@ R2-backed EIGENSTRAT PACKGENO reader.
 Reads SNP rows from a GENO file stored in Cloudflare R2 using HTTP range
 requests — one request per chunk — instead of local memory-mapping.
 
-GENO binary format (EIGENSOFT PACKGENO):
-  Header:  64-byte ASCII text — "GENO   {n_indiv} {n_snps} {hash1} {hash2}\\0..."
-  Body:    n_snps rows × ceil(n_indiv/4) bytes per row
-  Packing: 2 bits per genotype, LSB first within each byte:
-             bits 1-0  → individual j*4 + 0
-             bits 3-2  → individual j*4 + 1
-             bits 5-4  → individual j*4 + 2
-             bits 7-6  → individual j*4 + 3
-  Values:  0=hom_ref  1=het  2=hom_alt  3=missing
+The on-disk format (header size, MSB-first 2-bit packing) is documented on
+utils.parsers.GenoFile; both readers share the same header parser and the
+vectorised unpack_geno_rows() so they cannot drift apart again (ADR 0017).
 
 Range request strategy:
   For a sorted array of geno_indices spanning [min, max], we fetch
   bytes [header + min*bps, header + (max+1)*bps) in one request and
-  extract the requested rows from the buffer. At 32% SNP overlap density
-  this reads at most ~3× the data we need per chunk — acceptable given
+  extract the requested rows from the buffer. At ~32% SNP overlap density
+  this reads at most ~3x the data we need per chunk — acceptable given
   R2 has no egress fees.
 """
 from __future__ import annotations
@@ -29,16 +23,14 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import r2_client
+from .parsers import (
+    GENO_HEADER_READ,
+    packed_header_size,
+    parse_geno_header,
+    unpack_geno_rows,
+)
 
 log = logging.getLogger(__name__)
-
-# Bytes fetched to parse the header string; the real data offset is the
-# record length, padded to >= 48 bytes (see packed_header_size).
-GENO_HEADER_READ = 64
-
-
-def packed_header_size(bytes_per_record: int) -> int:
-    return max(48, bytes_per_record)
 
 
 @dataclass
@@ -64,12 +56,7 @@ class R2GenoFile:
     def open(cls, r2_key: str) -> 'R2GenoFile':
         """Fetch the header from R2 and return a configured instance."""
         header = r2_client.get_object_bytes(r2_key, byte_range=(0, GENO_HEADER_READ - 1))
-        header_str = header.split(b'\x00')[0].decode('ascii', errors='replace')
-        parts = header_str.split()
-        if not parts or parts[0] != 'GENO':
-            raise ValueError(f"Not a PACKGENO file (header={header_str!r}): {r2_key}")
-        n_indiv       = int(parts[1])
-        n_snps        = int(parts[2])
+        n_indiv, n_snps = parse_geno_header(header, r2_key)
         bytes_per_snp = (n_indiv + 3) // 4
         header_size   = packed_header_size(bytes_per_snp)
         log.info(
@@ -81,7 +68,7 @@ class R2GenoFile:
 
     def read_snp_row(self, snp_index: int) -> np.ndarray:
         """Read a single SNP row. Prefer read_chunk() for bulk reads."""
-        return self.read_chunk(np.array([snp_index], dtype=np.int32))[0]
+        return self.read_chunk(np.array([snp_index], dtype=np.int64))[0]
 
     def read_chunk(self, geno_indices: np.ndarray | list) -> np.ndarray:
         """
@@ -92,7 +79,7 @@ class R2GenoFile:
 
         Returns: (n, n_indiv) int8 — 0=hom_ref 1=het 2=hom_alt 3=missing
         """
-        geno_indices = np.asarray(geno_indices, dtype=np.int32)
+        geno_indices = np.asarray(geno_indices, dtype=np.int64)
         if len(geno_indices) == 0:
             return np.empty((0, self.n_indiv), dtype=np.int8)
 
@@ -104,21 +91,8 @@ class R2GenoFile:
         byte_end   = self.header_size + (max_idx + 1) * bps - 1
 
         raw = r2_client.get_object_bytes(self.r2_key, byte_range=(byte_start, byte_end))
-        buf = np.frombuffer(raw, dtype=np.uint8)
-
-        result = np.empty((len(geno_indices), self.n_indiv), dtype=np.int8)
-        for out_i, g_idx in enumerate(geno_indices):
-            row_start = (int(g_idx) - min_idx) * bps
-            row_bytes = buf[row_start : row_start + bps]
-            # MSB-first: first individual of each group is in the high bits.
-            gt = np.empty(len(row_bytes) * 4, dtype=np.int8)
-            gt[0::4] = (row_bytes >> 6)  & 0x03
-            gt[1::4] = (row_bytes >> 4)  & 0x03
-            gt[2::4] = (row_bytes >> 2)  & 0x03
-            gt[3::4] =  row_bytes        & 0x03
-            result[out_i] = gt[: self.n_indiv]
-
-        return result
+        span = np.frombuffer(raw, dtype=np.uint8).reshape(-1, bps)
+        return unpack_geno_rows(span[geno_indices - min_idx], self.n_indiv)
 
     def close(self) -> None:
         pass  # no persistent connection to close

@@ -1,7 +1,9 @@
 # ADR-0003: Pseudo-haploidise the Modern Individual for ASD Computation
 
-* Status: Accepted
+* Status: Accepted — computation amended by [ADR-0018](0018-pipeline-efficiency-and-intermediate-privacy.md)
 * Date: 2026-04-22
+
+> **Amendment (2026-12, ADR-0018):** the 10-draw average is now computed exactly. For ASD (a mean of absolute differences) the expected contribution of a het site under a random draw is exactly ½ whatever the ancient genotype, so the step uses that closed form: one pass, no RNG. Averaged pseudo-haploidisation is therefore numerically the same as treating het sites as 0.5. The "systematic bias" discussed below shifts every individual's distance by about the same amount and does not change the ranking. The rationale below is kept as the original record.
 
 ## Context and Problem Statement
 

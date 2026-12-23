@@ -7,7 +7,7 @@
 **Pipeline version source:** R2 manifest at `dataset/current_version.json` (read at startup; restart to pick up new versions)
 **Methodology reference:** [Uniparental analysis of Deep Maniot Greeks, *Communications Biology* 2026](https://www.nature.com/articles/s42003-026-09597-9)
 **Started:** April 2026
-**Last updated:** May 2026
+**Last updated:** December 2026
 
 ---
 
@@ -37,9 +37,9 @@ A web application where users upload their raw AncestryDNA, 23andMe, or similar 
 
 ---
 
-## Phase 1 — Core Analysis Engine (Individual 1 vs Ancient Dataset)
+## Phase 1 — Core Analysis Engine (modern individual vs ancient dataset)
 
-**Goal:** Implement lineage analysis methods matching the Deep Maniot study to compare Individual 1 against the full v62.0 ancient dataset and produce interpretable results. This phase is purely computational — no web interface.
+**Goal:** Implement lineage analysis methods matching the Deep Maniot study to compare the modern individual against the full AADR ancient dataset and produce interpretable results. This phase is purely computational — no web interface.
 
 **Status overview:**
 
@@ -58,7 +58,7 @@ A web application where users upload their raw AncestryDNA, 23andMe, or similar 
 
 **Status:** ✅ Implemented in `scripts/step1_parse_harmonise.py`. Outputs land in `output/step1_<label>/` (per-individual).
 
-**Objective:** Convert Individual 1's AncestryDNA file and the EIGENSTRAT ancient dataset into a common representation for comparison.
+**Objective:** Convert the modern individual's raw DNA file and the EIGENSTRAT ancient dataset into a common representation for comparison.
 
 **Tasks:**
 - Parse `modern_individual.txt` (rsID, chromosome, position, allele1, allele2; build GRCh37)
@@ -70,8 +70,8 @@ A web application where users upload their raw AncestryDNA, 23andMe, or similar 
 - Record the intersection size — this is the working SNP set
 
 **Expected outputs:**
-- `output/step1/snp_overlap.tsv` — list of overlapping SNPs with modern + ancient allele coding
-- `output/step1/modern_indv1_encoded.npy` — Individual 1 genotypes numerically encoded at overlap SNPs (0/1/2 dosage)
+- `output/step1_<label>/snp_overlap.tsv` — list of overlapping SNPs with modern + ancient allele coding
+- `output/step1_<label>/modern_indv_<label>_encoded.npy` — the modern individual genotypes numerically encoded at overlap SNPs (0/1/2 dosage)
 
 **Key considerations:**
 - AncestryDNA V2.0 array has ~700k SNPs; expect ~80–150k overlap with 1240k panel
@@ -84,28 +84,28 @@ A web application where users upload their raw AncestryDNA, 23andMe, or similar 
 
 **Status:** ✅ Implemented in `scripts/step2_haplogroup.py`. Outputs land in `output/step2_<label>/`.
 
-**Objective:** Determine Individual 1's Y-DNA (paternal) and mtDNA (maternal) haplogroup, placing them on the ancient phylogenetic tree exactly as done in the Deep Maniot study.
+**Objective:** Determine the modern individual's Y-DNA (paternal) and mtDNA (maternal) haplogroup, placing them on the ancient phylogenetic tree exactly as done in the Deep Maniot study.
 
 **Tasks:**
 
 **Y-DNA (paternal lineage):**
-- Extract chromosome Y SNPs from Individual 1's AncestryDNA file
+- Extract chromosome Y SNPs from the modern individual's raw DNA file
 - Map Y SNPs to the ISOGG/YCC haplogroup tree using branch-defining variants
 - Assign terminal haplogroup (e.g., R-M269, J-L26, E-V13)
 - Search `v62.0_1240k_public.ind` and `.anno` for ancient individuals sharing haplogroup at same or upstream branches
-- Compute phylogenetic distance from Individual 1 to each ancient Y-haplogroup match
+- Compute phylogenetic distance from the modern individual to each ancient Y-haplogroup match
 
 **mtDNA (maternal lineage):**
-- Extract mitochondrial SNPs from Individual 1's AncestryDNA file (chrMT)
+- Extract mitochondrial SNPs from the modern individual's raw DNA file (chrMT)
 - Assign mtDNA haplogroup using established mtDNA phylogeny (PhyloTree B17)
 - Search ancient dataset annotations for matching mtDNA haplogroups
 - Identify upstream and downstream branches in ancient samples
 
 **Expected outputs:**
-- `output/step2/ydna_haplogroup.json` — assigned Y haplogroup + confidence + branch-defining variants found
-- `output/step2/mtdna_haplogroup.json` — assigned mtDNA haplogroup
-- `output/step2/ancient_haplogroup_matches.tsv` — ancient individuals sharing Y or mt haplogroup with Individual 1, sorted by phylogenetic proximity
-- `output/step2/haplogroup_report.md` — human-readable interpretation
+- `output/step2_<label>/ydna_haplogroup.json` — assigned Y haplogroup + confidence + branch-defining variants found
+- `output/step2_<label>/mtdna_haplogroup.json` — assigned mtDNA haplogroup
+- `output/step2_<label>/ancient_haplogroup_matches.tsv` — ancient individuals sharing Y or mt haplogroup with the modern individual, sorted by phylogenetic proximity
+- `output/step2_<label>/haplogroup_report.md` — human-readable interpretation
 
 **Reference tools:**
 - ISOGG haplogroup trees (freely available, embed as JSON reference)
@@ -118,50 +118,50 @@ A web application where users upload their raw AncestryDNA, 23andMe, or similar 
 
 **Status:** ✅ Implemented in `scripts/step3_similarity_pca.py`. Outputs land in `output/step3_<label>/`.
 
-**Objective:** Beyond haplogroups, compute autosomal (whole-genome) similarity between Individual 1 and each ancient individual at the overlapping SNP set, identifying closest population-level matches.
+**Objective:** Beyond haplogroups, compute autosomal (whole-genome) similarity between the modern individual and each ancient individual at the overlapping SNP set, identifying closest population-level matches.
 
 **Method:** This mirrors the IBD and population affinity analysis used in the Deep Maniot study.
 
 **Tasks:**
 
 **Pairwise genetic distance:**
-- For each of the 17,629 ancient individuals, compute a genetic distance score to Individual 1
+- For each of the 17,629 ancient individuals, compute a genetic distance score to the modern individual
 - Use simple allele-sharing distance (ASD): proportion of overlapping SNPs where alleles differ, accounting for pseudo-haploidy of ancient samples
 - Filter ancient individuals by minimum SNP overlap threshold (e.g., ≥10,000 SNPs) to ensure reliable comparisons
 
 **Population-level summary:**
 - Aggregate individual distances to population means (using population labels from `.ind` file)
-- Rank populations by mean distance to Individual 1
+- Rank populations by mean distance to the modern individual
 - Identify top 20 closest ancient populations
 
 **PCA projection:**
-- Project Individual 1 into the PCA space of ancient individuals using the overlapping SNP set
+- Project the modern individual into the PCA space of ancient individuals using the overlapping SNP set
 - Use EIGENSOFT SmartPCA or equivalent Python implementation (scikit-allel / bed-reader)
-- Visualise Individual 1's position relative to ancient population clusters on PC1–PC2 and PC1–PC3
+- Visualise the modern individual's position relative to ancient population clusters on PC1–PC2 and PC1–PC3
 
 **Expected outputs:**
-- `output/step3/pairwise_distances.tsv` — distances to all 17,629 ancient individuals
-- `output/step3/population_distances.tsv` — mean/median distance per population, ranked
-- `output/step3/pca_coordinates.tsv` — PC loadings for ancient individuals + Individual 1 projected in
-- `output/step3/top_matches_report.md` — narrative of top ancient population matches with dates and geographies
+- `output/step3_<label>/pairwise_distances.tsv` — distances to all 17,629 ancient individuals
+- `output/step3_<label>/population_distances.tsv` — mean/median distance per population, ranked
+- `output/step3_<label>/pca_coordinates.tsv` — PC loadings for ancient individuals + the modern individual projected in
+- `output/step3_<label>/top_matches_report.md` — narrative of top ancient population matches with dates and geographies
 
 ---
 
 ### Step 1.4 — TMRCA Estimation for Closest Haplogroup Matches
 
-**Objective:** Estimate the time to most recent common ancestor between Individual 1 and their closest ancient haplogroup matches, as done in the Deep Maniot study using FTDNATiP-style mutation rate models.
+**Objective:** Estimate the time to most recent common ancestor between the modern individual and their closest ancient haplogroup matches, as done in the Deep Maniot study using FTDNATiP-style mutation rate models.
 
 **Tasks:**
-- For Y-DNA: count branch-defining SNP differences between Individual 1 and each ancient Y-haplogroup match
+- For Y-DNA: count branch-defining SNP differences between the modern individual and each ancient Y-haplogroup match
 - Apply Y-chromosome mutation rate (~0.74 × 10⁻⁹ substitutions/bp/year, or calibrate to known haplogroup ages)
 - Estimate TMRCA with confidence intervals for top 10 Y-haplogroup matches
 - For mtDNA: apply mtDNA mutation rate (~1.26 × 10⁻⁸ substitutions/bp/year) for maternal lineage TMRCA
 - Cross-validate TMRCA estimates against known archaeological dates of ancient samples where available
 
 **Expected outputs:**
-- `output/step4/ydna_tmrca.tsv` — TMRCA estimates (point estimate + 95% CI) for top ancient Y matches
-- `output/step4/mtdna_tmrca.tsv` — same for mtDNA
-- `output/step4/tmrca_timeline.json` — structured data for timeline visualisation
+- `output/step4_<label>/ydna_tmrca.tsv` — TMRCA estimates (point estimate + 95% CI) for top ancient Y matches
+- `output/step4_<label>/mtdna_tmrca.tsv` — same for mtDNA
+- `output/step4_<label>/tmrca_timeline.json` — structured data for timeline visualisation
 
 ---
 
@@ -180,7 +180,7 @@ A web application where users upload their raw AncestryDNA, 23andMe, or similar 
 
 **Status:** ✅ Implemented in `scripts/step1_6_synthesis.py`. Outputs land in `output/step1_6_<label>/`: `report.json` (consolidated structured doc, schema_version 1.0) and `map_data.geojson` (FeatureCollection of top autosomal + Y-TMRCA matches). Markdown synthesis stays in `run_local.py`'s `build_report`.
 
-**Objective:** Synthesise outputs from steps 1.1–1.5 into a structured, human-readable report for Individual 1.
+**Objective:** Synthesise outputs from steps 1.1–1.5 into a structured, human-readable report for the modern individual.
 
 **Tasks:**
 - Write a narrative interpretation: paternal lineage origin and migration story, maternal lineage origin, autosomal closest ancient populations, estimated timeframes
@@ -189,9 +189,9 @@ A web application where users upload their raw AncestryDNA, 23andMe, or similar 
 - Flag any anomalies (e.g., very low SNP overlap with best matches, conflicting haplogroup vs autosomal signals)
 
 **Expected outputs:**
-- `output/step6/individual1_report.json` — full structured result (used as template for web platform)
-- `output/step6/individual1_report.md` — human-readable version
-- `output/step6/individual1_map_data.geojson` — geographic coordinates of ancient matches for map rendering
+- `output/step6_<label>/individual1_report.json` — full structured result (used as template for web platform)
+- `output/step6_<label>/individual1_report.md` — human-readable version
+- `output/step6_<label>/individual1_map_data.geojson` — geographic coordinates of ancient matches for map rendering
 
 ---
 
@@ -247,7 +247,10 @@ Format is auto-detected by `parse_modern_dna(path, fmt="auto")` (vendor header s
 
 ### Step 3.2 — Pipeline Optimisation
 
-The AADR .geno is ~5–7 GB (v62: 5.4 GB, v66: 7.2 GB). For production:
+**Done (2026-12, [ADR 0018](decisions/0018-pipeline-efficiency-and-intermediate-privacy.md)):** exact single-pass ASD (replacing 10 Monte Carlo draws), Gram-matrix admixture bootstrap, vectorised GENO unpacking shared by both readers, one boto3 client per process, AADR metadata cached locally per version, shared step plumbing in `scripts/utils/pipeline.py`. Job time is now dominated by streaming the `.geno` span from R2 in steps 1.3 and 1.5.
+
+The AADR .geno is ~5–7 GB (v62: 5.4 GB, v66: 7.2 GB). Further ideas for production:
+- Read each `.geno` chunk once and feed both step 1.3 (ASD) and step 1.5 (source frequencies), or cache the `.geno` on a long-lived compute host
 - Pre-compute a population-level SNP matrix (mean allele frequencies per population per SNP) to reduce per-user computation from O(17,629 individuals) to O(~450 populations)
 - Pre-compute PCA eigenvectors on the ancient dataset once; project each new user in without recomputing
 - Cache haplogroup reference trees in memory
@@ -371,18 +374,20 @@ Treat the raw modern-individual file as the most sensitive object in the system.
 
 **Shipped:** full pipeline (steps 1.1–1.6), Cloudflare backend (Worker + R2 + D1 + KV), presigned-PUT upload + verified deletion, React frontend on Pages, AADR **v66** (tgeno→packed + geno reader fix, ADR 0017), AncestryDNA + 23andMe input, and validated end-to-end (a real upload → correct person-specific report).
 
+**Shipped 2026-12 (production hardening):** report map + PCA scatter, per-job access tokens, CORS allow-list, per-IP rate limiting, security headers + CSP, validated and atomic job state transitions, daily Worker-cron reaper, TGENO auto-conversion in `update_aadr.py`, CI with dependency audits, pipeline efficiency and privacy fixes (ADRs 0018, 0019), R2 reads that retry when a connection drops mid-download (one reset used to fail a whole job). Measured on a real sample: compute for step 3 distances is ~9× faster (348 s → 39 s) and the admixture bootstrap ~36× faster (29 s → 0.8 s); outputs match main to within sampling noise. End-to-end time is still dominated by R2 streaming, which item 4 addresses.
+
 What's left, in priority order:
 
-1. **Y-DNA SNP→tree resolution (ISOGG map).** Ancient Y recorded in SNP notation (`R-M269`) is crudely stripped to `R`, so those individuals are *missed* by the haplogroup matcher (it only reads branch notation like `R1b1a1b`). Load an ISOGG SNP→haplogroup map so `M269 → R1b1a1b`, giving richer/correct paternal matches — and improving the modern Y caller's resolution too. (Larger task: thousands of SNPs.)
-2. **Wire PCA into the report.** Step 3 computes PCA, but `report.json` (`pca` field) and the frontend scatter plot aren't hooked up — currently a placeholder.
-3. **Auto-convert AADR `tgeno` on ingest.** Teach `update_aadr.py` to run `convert_tgeno_to_packed.py` so future AADR releases don't reintroduce the transposed-format problem (ADR 0017).
-4. **Reaper Cron Trigger.** `scripts/reaper.py` exists; wire a Cloudflare Cron Trigger (or a cron on the daemon host) to sweep orphaned uploads daily.
-5. **More input formats.** Extend the parser to FamilyTreeDNA, MyHeritage, Living DNA (AncestryDNA + 23andMe done).
-6. **Move compute off the local daemon.** Containerise and run on Cloudflare Containers or a scale-to-zero runner (Fly Machines / Cloud Run) so no local machine is required.
+0. ~~**Deploy the hardening.**~~ ✅ 2026-12-23. D1 migration applied, Worker and frontend deployed, old R2 intermediates purged, live smoke test passed (tokens, CORS, headers/CSP, legacy links still work).
+1. **Retention + privacy notice (SECURITY.md O6/O7).** Choose how long reports are kept and publish a privacy notice. These are policy decisions; the reaper can enforce retention in a few lines once a period is chosen.
+2. ~~**Y-DNA SNP→tree resolution.**~~ ✅ 2026-12-23. Ancient Y calls in SNP notation (`R-M269`) used to be stripped to `R`, which never reached the 2-character match threshold, so about 10,300 of the ~11,600 Y-called ancient males could never match. Matching now uses AADR's own ISOGG-notation column (`R1b1a1b`), which needs no external map. 11,236 are now placeable; the remainder are basal paragroups (`CT`, `BT`, `IJ`). Display still shows the original call. Caveat: AADR's ISOGG names follow ISOGG v15.73, while `scripts/data/ydna_markers.json` may use a different tree version, so deep names can drift between versions.
+3. **Host the compute.** Containerise the daemon and run it on Cloudflare Containers or a scale-to-zero runner (Fly Machines / Cloud Run), so no operator machine needs to stay on.
+4. **Single pass over the `.geno`.** Steps 1.3 and 1.5 each stream the overlap span from R2; sharing one read would roughly halve job time (ADR 0018).
+5. **More input formats.** FamilyTreeDNA, MyHeritage, Living DNA.
 
 **Working files:**
 - Modern: your consumer DNA file in `data/input_data/` (gitignored, local-only)
-- Ancient (local): `data/input_data/v62.0_1240k_public.{geno,ind,snp,anno}`
+- Ancient (local, optional): `data/input_data/v<NN>…{geno,ind,snp,anno}` — used only if complete and non-empty
 - Ancient (R2):   `dataset/v66/v66.1240K.aadr.PUB.{geno,ind,snp,anno}`
 - Entry point:    `python scripts/run_local.py --dna <file> --label <name>`
 
@@ -392,13 +397,13 @@ What's left, in priority order:
 
 | Phase | Description | Estimated Scope |
 |-------|-------------|-----------------|
-| Phase 1 | Core analysis engine — Individual 1 vs ancient dataset | ✅ complete (6/6 steps done) |
-| Phase 2 | Web platform architecture design | ~1–2 weeks |
+| Phase 1 | Core analysis engine — modern individual vs ancient dataset | ✅ complete (6/6 steps done) |
+| Phase 2 | Web platform architecture (Cloudflare Workers/R2/D1/Pages) | ✅ deployed |
 | Phase 3 | Production pipeline integration | ~2–3 weeks |
-| Phase 4 | Visualisations and user report UI | ~3–4 weeks |
+| Phase 4 | Visualisations and user report UI | ✅ report, map, PCA live |
 | Phase 5 | Privacy, ethics, legal | Parallel with Phases 2–4 |
 | Phase 6 | Beta launch and scale | ~2–3 weeks |
 
 ---
 
-*Last updated: May 2026*
+*Last updated: December 2026*

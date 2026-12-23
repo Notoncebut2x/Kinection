@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   started_at      INTEGER,                        -- when daemon picked it up
   completed_at    INTEGER,                        -- when results were written
   error           TEXT
+  -- + access_token_hash TEXT  (migrations/0001_job_access_token.sql)
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status      ON jobs(status);

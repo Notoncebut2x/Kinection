@@ -22,7 +22,7 @@ STAGED=$(git diff --cached --name-only --diff-filter=ACMR || true)
 # ---------------------------------------------------------------------------
 # 1. Block personal genetic data paths
 # ---------------------------------------------------------------------------
-FORBIDDEN_PATHS=$(printf "%s\n" "${STAGED}" | grep -E "^(output/|data/input_data/)" || true)
+FORBIDDEN_PATHS=$(printf "%s\n" "${STAGED}" | grep -E "^(output/|data/)" || true)
 if [ -n "${FORBIDDEN_PATHS}" ]; then
   red "Personal genetic data must never be committed:"
   printf "    %s\n" ${FORBIDDEN_PATHS}

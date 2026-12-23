@@ -11,12 +11,11 @@ Handles:
 from __future__ import annotations
 
 import csv
-import struct
 import logging
 import mmap
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
 
 import numpy as np
 
@@ -71,7 +70,8 @@ def resolve_local_aadr(data_dir: Path) -> dict[str, Path]:
     versions are present, the newest by lexicographic-but-numeric ordering
     of the leading `v<NN>` token wins (so v66 beats v62).
 
-    Raises FileNotFoundError if any of the four extensions is missing.
+    Raises FileNotFoundError if any of the four extensions is missing (or
+    present only as an empty file).
     """
     def version_key(p: Path) -> tuple[int, str]:
         # Extract the leading vNN to sort versions numerically.
@@ -90,7 +90,11 @@ def resolve_local_aadr(data_dir: Path) -> dict[str, Path]:
     for ext in ("geno", "ind", "snp", "anno"):
         candidates: list[Path] = []
         for pat in patterns:
-            candidates.extend(data_dir.glob(pat.format(ext=ext)))
+            # Skip 0-byte files: iCloud-offloaded placeholders and failed
+            # downloads look present but can't be read.
+            candidates.extend(
+                f for f in data_dir.glob(pat.format(ext=ext)) if f.stat().st_size > 0
+            )
         if not candidates:
             missing.append(ext)
             continue
@@ -132,6 +136,64 @@ class Individual:
     index: int          # 0-based column index in .geno file
 
 
+_ISOGG_NOTATION = re.compile(r"^[A-T][0-9a-z]*$")
+
+_DOI = re.compile(r"^10\.\d{4,9}/\S+$")
+_YEAR_SUFFIX = re.compile(r"((?:19|20)\d{2})[a-z]?$")
+_NAME_PARTICLES = {"dela": "de la", "delos": "de los", "de": "de", "vanden": "van den",
+                   "vander": "van der", "van": "van", "von": "von", "da": "da", "di": "di"}
+
+
+def doi_url(raw: str) -> str:
+    """Normalise an AADR DOI cell to https://doi.org/<doi>; '' if it isn't one.
+
+    Only well-formed DOIs are returned, so the value is always safe to use
+    as a link target."""
+    v = (raw or "").strip()
+    for prefix in ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "doi:"):
+        if v.lower().startswith(prefix):
+            v = v[len(prefix):]
+            break
+    return f"https://doi.org/{v}" if _DOI.match(v) else ""
+
+
+def format_citation(code: str) -> str:
+    """'MathiesonReichNature2018' → 'Mathieson et al. 2018'.
+
+    AADR paper codes are FirstAuthor + LastAuthor + Journal + Year. Handles
+    accented capitals, hyphenated surnames and lowercase particles
+    ('delaFuente…' → 'de la Fuente'). Falls back to the raw code."""
+    code = (code or "").strip()
+    if not code or code.lower().startswith("unpublished"):
+        return "Unpublished" if code else ""
+    i = 0
+    while i < len(code) and code[i].islower():
+        i += 1
+    particle = code[:i]
+    if i >= len(code) or not code[i].isupper():
+        return code
+    j = i + 1
+    while j < len(code):
+        ch = code[j]
+        if ch.islower() or ch in "'’":
+            j += 1
+        elif ch == "-" and j + 1 < len(code) and code[j + 1].isupper():
+            j += 2
+        else:
+            break
+    if particle and particle not in _NAME_PARTICLES:
+        return code
+    surname = code[i:j]
+    if particle:
+        surname = f"{_NAME_PARTICLES[particle]} {surname}"
+    year = _YEAR_SUFFIX.search(code)
+    return f"{surname} et al. {year.group(1)}" if year else f"{surname} et al."
+
+
+def _is_y_call(call: str) -> bool:
+    return bool(call) and call not in ("..", "") and not call.lower().startswith("n/a")
+
+
 @dataclass
 class AnnoRecord:
     genetic_id: str
@@ -150,6 +212,18 @@ class AnnoRecord:
     mtdna_haplogroup: str
     snps_1240k: int | None      # SNPs hit on 1240k autosomal set
     assessment: str
+    publication: str = ""       # AADR paper code, e.g. 'MathiesonReichNature2018'
+    publication_doi: str = ""   # DOI of the paper whose data AADR uses
+
+    @property
+    def publication_url(self) -> str:
+        """https://doi.org/… link for the source paper, or '' if none."""
+        return doi_url(self.publication_doi)
+
+    @property
+    def publication_citation(self) -> str:
+        """Short human citation, e.g. 'Mathieson et al. 2018'."""
+        return format_citation(self.publication)
 
     @property
     def date_ce(self) -> float | None:
@@ -160,11 +234,29 @@ class AnnoRecord:
 
     @property
     def best_y_haplogroup(self) -> str:
-        """Return the best available Y haplogroup call."""
-        for field in (self.ydna_manual, self.ydna_terminal, self.ydna_isogg):
-            if field and field not in ("..", "", "n/a", "n/a  (sex unknown)"):
-                return field
+        """Best available Y call for display (often SNP notation, e.g. 'R-M269')."""
+        for call in (self.ydna_manual, self.ydna_terminal, self.ydna_isogg):
+            if _is_y_call(call):
+                return call
         return ""
+
+    @property
+    def y_haplogroup_isogg(self) -> str:
+        """Y call in ISOGG tree notation ('R1b1a1b'), for tree-prefix matching.
+
+        AADR records most Y calls in SNP notation ('R-M269'), which can't be
+        compared by prefix: stripping it leaves only the root letter. The
+        ISOGG column places the same call in the tree. Falls back to a
+        manual call that is itself in tree notation; '' if neither exists.
+        A trailing '~' (ISOGG 'provisional') is removed.
+        """
+        for call in (self.ydna_isogg, self.ydna_manual):
+            if _is_y_call(call):
+                call = call.strip().rstrip("~")
+                if _ISOGG_NOTATION.match(call):
+                    return call
+        return ""
+
 
     @property
     def valid_mtdna(self) -> str:
@@ -443,6 +535,8 @@ _ANNO_COLUMN_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     ("mtdna_haplogroup", ("mtdna haplogroup",)),      # not "mtDNA coverage"/"mtDNA match"
     ("snps_1240k",       ("snps hit on autosomal targets", "1240k")),  # the 1240k panel, not 2M/HO
     ("assessment",       ("assessment",)),            # "ASSESSMENT" wins over "ASSESSMENT WARNINGS" (earlier col)
+    ("publication",      ("publication abbreviation",)),  # not "First publication"
+    ("publication_doi",  ("doi for publication",)),
 ]
 
 
@@ -513,12 +607,12 @@ def parse_anno_file(path: Path) -> dict[str, AnnoRecord]:
                 col_map[full_name] = short_key
                 assigned.add(short_key)
 
+        short_to_full = {short: full for full, short in col_map.items()}
+
         for row in reader:
-            def get(key: str, default: str = "") -> str:
-                for full, short in col_map.items():
-                    if short == key:
-                        return (row.get(full) or "").strip()
-                return default
+            def get(key: str) -> str:
+                full = short_to_full.get(key)
+                return (row.get(full) or "").strip() if full else ""
 
             genetic_id = get("genetic_id")
             if not genetic_id:
@@ -541,6 +635,8 @@ def parse_anno_file(path: Path) -> dict[str, AnnoRecord]:
                 mtdna_haplogroup=get("mtdna_haplogroup"),
                 snps_1240k=_safe_int(get("snps_1240k")),
                 assessment=_normalize_assessment(get("assessment")),
+                publication=get("publication"),
+                publication_doi=get("publication_doi"),
             )
             records[genetic_id] = rec
 
@@ -554,14 +650,41 @@ def parse_anno_file(path: Path) -> dict[str, AnnoRecord]:
 
 # The header string is short ("GENO n m h h"); this is only how many bytes
 # we read to *parse* it. The real data offset is the record length (see
-# header_size_for below), which EIGENSOFT pads to at least 48 bytes.
+# packed_header_size below), which EIGENSOFT pads to at least 48 bytes.
 GENO_HEADER_READ = 64
+
+# Bit shifts for MSB-first 2-bit unpacking: first individual of each byte
+# lives in bits 6-7.
+_MSB_SHIFTS = np.array([6, 4, 2, 0], dtype=np.uint8)
 
 
 def packed_header_size(bytes_per_record: int) -> int:
     """EIGENSOFT packedancestrymap header occupies one full record, padded to
     a minimum of 48 bytes: max(48, bytes_per_record). Data rows follow."""
     return max(48, bytes_per_record)
+
+
+def parse_geno_header(raw_header: bytes, source: object = "") -> tuple[int, int]:
+    """Parse a PACKGENO header ("GENO n_indiv n_snps h1 h2") -> (n_indiv, n_snps)."""
+    header_str = raw_header.split(b"\x00")[0].decode("ascii", errors="replace")
+    parts = header_str.split()
+    if not parts or parts[0] != "GENO":
+        raise ValueError(f"Not a PACKGENO file (header={header_str[:40]!r}): {source}")
+    return int(parts[1]), int(parts[2])
+
+
+def unpack_geno_rows(packed: np.ndarray, n_indiv: int) -> np.ndarray:
+    """
+    Vectorised unpack of PACKGENO rows.
+
+    packed: (n_rows, bytes_per_snp) uint8, MSB-first 2-bit genotypes.
+    Returns (n_rows, n_indiv) int8 — 0=hom ref 1=het 2=hom alt 3=missing.
+    """
+    packed = np.asarray(packed, dtype=np.uint8)
+    if packed.ndim == 1:
+        packed = packed[np.newaxis, :]
+    gt = (packed[:, :, np.newaxis] >> _MSB_SHIFTS) & 0x03      # (n, bps, 4)
+    return gt.reshape(packed.shape[0], -1)[:, :n_indiv].view(np.int8)
 
 
 @dataclass
@@ -577,6 +700,9 @@ class GenoFile:
         individual of the group is in bits 6-7, i.e.
         value = (byte >> (2 * (3 - (i % 4)))) & 3.
           0 = homozygous ref  1 = het  2 = homozygous alt  3 = missing
+
+    Shares read_chunk()/read_snp_row() with utils.r2_geno.R2GenoFile so the
+    two backends are interchangeable in the analysis scripts.
     """
     path: Path
     n_indiv: int
@@ -589,19 +715,16 @@ class GenoFile:
     @classmethod
     def open(cls, path: Path) -> "GenoFile":
         path = Path(path)
+        if path.stat().st_size == 0:
+            raise ValueError(
+                f"GENO file is empty (0 bytes): {path}. If it lives in iCloud "
+                f"Drive it may be an offloaded placeholder — download it first."
+            )
         with open(path, "rb") as fh:
-            raw_header = fh.read(GENO_HEADER_READ)
+            n_indiv, n_snps = parse_geno_header(fh.read(GENO_HEADER_READ), path)
 
-        header_str = raw_header.split(b"\x00")[0].decode("ascii", errors="replace")
-        parts = header_str.split()
-        if parts[0] != "GENO":
-            raise ValueError(f"Not a PACKGENO file (magic={parts[0]!r}): {path}")
-
-        n_indiv = int(parts[1])
-        n_snps = int(parts[2])
         bytes_per_snp = (n_indiv + 3) // 4
         header_size = packed_header_size(bytes_per_snp)
-
         obj = cls(
             path=path,
             n_indiv=n_indiv,
@@ -619,11 +742,10 @@ class GenoFile:
         actual_size = obj._mm.size()
         if actual_size < expected_size:
             missing = expected_size - actual_size
-            missing_snps = missing // bytes_per_snp
             logger.warning(
                 "GENO file is %d bytes short (~%d SNPs truncated). "
                 "The download may be incomplete.",
-                missing, missing_snps,
+                missing, missing // bytes_per_snp,
             )
 
         logger.info(
@@ -645,70 +767,20 @@ class GenoFile:
         self.close()
 
     def read_snp_row(self, snp_index: int) -> np.ndarray:
-        """
-        Return genotypes for all individuals at a given SNP (0-based index).
-
-        Output: int8 array of length n_indiv
-            0 = hom ref, 1 = het, 2 = hom alt, 3 = missing
-        """
-        # Cast to int64 before multiply — snp_index * bytes_per_snp can exceed int32 max
-        offset = self.header_size + int(snp_index) * self.bytes_per_snp
-        raw = self._mm[offset: offset + self.bytes_per_snp]
-        raw_np = np.frombuffer(raw, dtype=np.uint8)
-
-        # Unpack 4 genotypes per byte (2 bits each, MSB first: first
-        # individual of the group is in the high bits).
-        gt = np.empty(len(raw_np) * 4, dtype=np.int8)
-        gt[0::4] = (raw_np >> 6) & 0x03
-        gt[1::4] = (raw_np >> 4) & 0x03
-        gt[2::4] = (raw_np >> 2) & 0x03
-        gt[3::4] = raw_np & 0x03
-
-        return gt[: self.n_indiv]
-
-    def read_individual_column(self, indiv_index: int) -> np.ndarray:
-        """
-        Return genotypes for one individual across all SNPs.
-
-        This reads the entire file sequentially — use read_snp_row for
-        random access to individual SNPs.
-
-        Output: int8 array of length n_snps
-        """
-        byte_col = indiv_index // 4
-        bit_shift = (3 - (indiv_index % 4)) * 2   # MSB-first
-        mask = 0x03
-
-        genotypes = np.empty(self.n_snps, dtype=np.int8)
-        for snp_i in range(self.n_snps):
-            offset = self.header_size + int(snp_i) * self.bytes_per_snp + byte_col
-            if offset >= self._mm.size():
-                genotypes[snp_i] = 3  # missing — truncated file
-                continue
-            byte_val = self._mm[offset]
-            genotypes[snp_i] = (byte_val >> bit_shift) & mask
-
-        return genotypes
+        """Genotypes for all individuals at one SNP (0-based): int8 (n_indiv,)."""
+        return self.read_chunk([snp_index])[0]
 
     def read_chunk(self, geno_indices: list | np.ndarray) -> np.ndarray:
         """
         Read multiple SNP rows at once. Returns (n, n_indiv) int8 array.
 
-        Provides the same interface as R2GenoFile.read_chunk() so the two
-        backends are interchangeable in the analysis scripts.
+        Rows are gathered straight out of the memory map (no per-row Python
+        work) and unpacked in a single vectorised pass.
         """
-        geno_indices = np.asarray(geno_indices, dtype=np.int32)
-        result = np.empty((len(geno_indices), self.n_indiv), dtype=np.int8)
-        for i, snp_idx in enumerate(geno_indices):
-            result[i] = self.read_snp_row(int(snp_idx))
-        return result
-
-    def iter_snp_rows(self, snp_indices: list[int] | None = None) -> Iterator[tuple[int, np.ndarray]]:
-        """
-        Iterate over SNP rows, yielding (snp_index, genotype_array) tuples.
-
-        If snp_indices is None, iterates all SNPs in order.
-        """
-        indices = snp_indices if snp_indices is not None else range(self.n_snps)
-        for i in indices:
-            yield i, self.read_snp_row(i)
+        geno_indices = np.asarray(geno_indices, dtype=np.int64)
+        if len(geno_indices) == 0:
+            return np.empty((0, self.n_indiv), dtype=np.int8)
+        body = np.frombuffer(self._mm, dtype=np.uint8, offset=self.header_size)
+        n_rows = len(body) // self.bytes_per_snp
+        matrix = body[: n_rows * self.bytes_per_snp].reshape(n_rows, self.bytes_per_snp)
+        return unpack_geno_rows(matrix[geno_indices], self.n_indiv)

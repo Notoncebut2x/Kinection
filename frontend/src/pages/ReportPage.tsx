@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, ApiError } from '@/api/client'
+import { tokenFragment } from '@/lib/jobToken'
 import { AdmixtureChart } from '@/components/report/AdmixtureChart'
 import { HaplogroupMatches } from '@/components/report/HaplogroupMatches'
 import { IndividualMatches } from '@/components/report/IndividualMatches'
-import { MapPlaceholder } from '@/components/report/MapPlaceholder'
-import { PcaPlaceholder } from '@/components/report/PcaPlaceholder'
+import { MatchMap } from '@/components/report/MatchMap'
+import { PcaChart } from '@/components/report/PcaChart'
 import { PopulationMatches } from '@/components/report/PopulationMatches'
 import { ReportHeader } from '@/components/report/ReportHeader'
 import { TmrcaSection } from '@/components/report/TmrcaSection'
@@ -41,7 +42,9 @@ export function ReportPage() {
           err instanceof ApiError
             ? err.status === 409
               ? 'The report is not ready yet (job is not complete).'
-              : `Could not load report (${err.status}): ${err.message}`
+              : err.status === 404
+                ? 'Report not found. Check that you opened the full link, including the part after “#”.'
+                : `Could not load report (${err.status}): ${err.message}`
             : 'Could not load report'
         setError(msg)
       } finally {
@@ -85,7 +88,7 @@ export function ReportPage() {
           </CardContent>
         </Card>
         <Link
-          to={`/jobs/${id}`}
+          to={`/jobs/${id}${tokenFragment(id!)}`}
           className="text-sm text-muted-foreground underline-offset-4 hover:underline"
         >
           ← Back to status
@@ -123,11 +126,11 @@ export function ReportPage() {
       <HaplogroupMatches matches={report.haplogroup_matches} />
       <PopulationMatches matches={report.top_population_matches} />
       <IndividualMatches matches={report.top_individual_matches} />
-      <MapPlaceholder geojson={geojson} />
-      <PcaPlaceholder pca={report.pca} />
+      <MatchMap geojson={geojson} />
+      <PcaChart pca={report.pca} />
 
       <Link
-        to={`/jobs/${id}`}
+        to={`/jobs/${id}${tokenFragment(id!)}`}
         className="text-sm text-muted-foreground underline-offset-4 hover:underline"
       >
         ← Back to status

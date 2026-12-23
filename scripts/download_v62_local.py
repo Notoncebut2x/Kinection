@@ -1,14 +1,14 @@
 """
 Download AADR v62.0 1240K public files from Harvard Dataverse to data/input_data/.
 
-Used when the local AADR copy was deleted and v66 (on R2) is in TGENO format
-that the existing readers don't support.
+Optional: only needed for fully offline runs. run_local.py uses a local AADR
+copy when one is complete and non-empty, and otherwise streams the current
+version (v66) from R2.
 
 Streams directly to disk with progress reporting.
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import requests

@@ -2,15 +2,23 @@
 AADR dataset update checker and R2 uploader.
 
 Uses the Harvard Dataverse API to detect the latest AADR release, then
-streams the 1240K public dataset files directly into R2 without writing
-them to local disk. Writes a manifest at dataset/current_version.json
-which r2_client.py reads at runtime — restart the daemon to pick up
-the new version.
+streams the 1240K public dataset files into R2. Writes the manifest at
+dataset/current_version.json LAST (so a partial upload never becomes
+"current"); r2_client.py reads it at runtime — restart the daemon to pick
+up the new version.
+
+The .geno is checked before upload: AADR v66+ ships it in the transposed
+TGENO layout, which the pipeline can't range-read (ADR 0017). TGENO files
+are downloaded to --workdir, converted to standard packed GENO with
+convert_tgeno_to_packed.py, verified, uploaded and deleted. That needs
+about 2x the .geno size (~15 GB) of free disk; standard GENO files are
+streamed straight through without touching disk.
 
 Usage:
   python scripts/update_aadr.py              # check and upload if newer
   python scripts/update_aadr.py --check      # print version info only
   python scripts/update_aadr.py --force      # re-upload even if current
+  python scripts/update_aadr.py --workdir /big/disk   # where TGENO conversion happens
 
 Required environment (copy .env.example → .env):
   R2_ENDPOINT_URL, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
@@ -21,7 +29,9 @@ import argparse
 import json
 import logging
 import re
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -185,6 +195,75 @@ def stream_to_r2(file_id: int, filename: str, version: str, size_bytes: int) -> 
     log.info("done: %s", key)
 
 
+def remote_geno_magic(file_id: int) -> str:
+    """First header token of a Dataverse .geno: 'GENO' or 'TGENO'."""
+    r = requests.get(dataverse_download_url(file_id), headers={"Range": "bytes=0-63"},
+                     stream=True, timeout=60, allow_redirects=True)
+    r.raise_for_status()
+    head = r.raw.read(64)
+    r.close()
+    return head.split(b"\x00")[0].decode("ascii", errors="replace").split()[0]
+
+
+def convert_and_upload_tgeno(f: dict, version: str, workdir: Path) -> None:
+    """Download a TGENO .geno, convert to packed GENO, verify, upload (ADR 0017)."""
+    from scripts.convert_tgeno_to_packed import convert
+    from scripts.utils.parsers import GenoFile
+
+    need = 2 * f["size_bytes"] + 1_000_000_000
+    free = shutil.disk_usage(workdir).free
+    if free < need:
+        raise SystemExit(
+            f"TGENO conversion needs ~{need / 1e9:.1f} GB free in {workdir} "
+            f"(have {free / 1e9:.1f} GB). Re-run with --workdir on a larger disk."
+        )
+
+    tmp = Path(tempfile.mkdtemp(prefix="aadr_tgeno_", dir=workdir))
+    src, dst = tmp / "input.tgeno", tmp / f["filename"]
+    try:
+        log.info("TGENO detected: downloading %s (%.2f GB) for conversion",
+                 f["filename"], f["size_bytes"] / 1e9)
+        with requests.get(dataverse_download_url(f["file_id"]), stream=True,
+                          timeout=120, allow_redirects=True) as resp:
+            resp.raise_for_status()
+            with open(src, "wb") as out:
+                shutil.copyfileobj(_ProgressReader(resp.raw, f["size_bytes"], f["filename"]),
+                                   out, length=16 * 1024 * 1024)
+
+        convert(src, dst)
+        src.unlink()
+
+        # Verify the output parses as standard GENO with the expected size.
+        with GenoFile.open(dst) as g:
+            expected = g.header_size + g.n_snps * g.bytes_per_snp
+            if dst.stat().st_size != expected:
+                raise RuntimeError(f"converted GENO is {dst.stat().st_size} bytes, expected {expected}")
+            log.info("converted GENO verified: %d individuals x %d SNPs", g.n_indiv, g.n_snps)
+
+        key = f"dataset/{version}/{f['filename']}"
+        log.info("uploading converted %s → r2://%s", f["filename"], key)
+        r2_client.get_r2_client().upload_file(
+            str(dst), r2_client.R2_BUCKET, key,
+            Config=TransferConfig(multipart_threshold=128 * 1024 * 1024,
+                                  multipart_chunksize=128 * 1024 * 1024,
+                                  max_concurrency=4, use_threads=True),
+        )
+        log.info("done: %s", key)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def upload_file_entry(f: dict, version: str, workdir: Path) -> None:
+    if f["filename"].lower().endswith(".geno"):
+        magic = remote_geno_magic(f["file_id"])
+        if magic == "TGENO":
+            convert_and_upload_tgeno(f, version, workdir)
+            return
+        if magic != "GENO":
+            raise SystemExit(f"{f['filename']}: unrecognised .geno header {magic!r}")
+    stream_to_r2(f["file_id"], f["filename"], version, f["size_bytes"])
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -197,6 +276,8 @@ def main() -> None:
                         help="Check version status only — do not download")
     parser.add_argument("--force", action="store_true",
                         help="Re-upload even if R2 already has the latest version")
+    parser.add_argument("--workdir", type=Path, default=Path(tempfile.gettempdir()),
+                        help="Scratch dir for TGENO→GENO conversion (needs ~2x .geno size free)")
     args = parser.parse_args()
 
     current = get_r2_version()
@@ -228,7 +309,7 @@ def main() -> None:
     log.info("Starting upload for %s ...", target)
     # Upload smallest files first (ind, snp, anno) then geno last
     for f in sorted(files, key=lambda x: x["size_bytes"]):
-        stream_to_r2(f["file_id"], f["filename"], target, f["size_bytes"])
+        upload_file_entry(f, target, args.workdir)
 
     write_manifest(target, files)
     log.info("All done. R2 is now at %s. Restart the daemon to pick up the new version.", target)

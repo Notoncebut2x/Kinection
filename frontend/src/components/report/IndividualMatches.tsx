@@ -7,7 +7,30 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import type { IndividualMatch } from '@/types/report'
+import type { IndividualMatch, Publication } from '@/types/report'
+
+/** Only https DOI links are rendered as links (defence in depth). */
+function safeDoiUrl(url: string | null | undefined): string | null {
+  return url && url.startsWith('https://doi.org/') ? url : null
+}
+
+function PublicationCell({ pub }: { pub: Publication | null | undefined }) {
+  if (!pub) return <span className="text-muted-foreground">—</span>
+  const href = safeDoiUrl(pub.url)
+  if (!href) return <span title={pub.code}>{pub.citation}</span>
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={`${pub.code} — opens the journal article`}
+      className="text-primary underline-offset-4 hover:underline"
+    >
+      {pub.citation}
+      <span className="sr-only"> (opens in a new tab)</span>
+    </a>
+  )
+}
 
 export function IndividualMatches({
   matches,
@@ -33,6 +56,7 @@ export function IndividualMatches({
                 <TableHead className="text-right">SNPs</TableHead>
                 <TableHead>Date</TableHead>
                 <TableHead>Country</TableHead>
+                <TableHead>Source</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -51,6 +75,9 @@ export function IndividualMatches({
                   </TableCell>
                   <TableCell>{m.date_display}</TableCell>
                   <TableCell>{m.political_entity}</TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <PublicationCell pub={m.publication} />
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

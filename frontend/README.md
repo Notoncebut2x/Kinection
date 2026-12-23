@@ -32,32 +32,35 @@ If unset, the client defaults to `http://localhost:8787` (local Worker dev).
 
 ## Flow
 
-1. `/` — pick a raw DNA `.txt` file, optional label, upload. The client calls
-   `POST /uploads/url` for a presigned R2 URL, `PUT`s the file directly to R2,
-   then calls `markUploadComplete()`.
-2. `/jobs/:id` — polls `GET /jobs/:id` every 3s; shows status; has a
+1. `/` — pick a raw DNA `.txt` file (AncestryDNA or 23andMe), optional label,
+   upload. The client calls `POST /uploads/url` (receives a presigned R2 URL and
+   the job's **access token**), `PUT`s the file directly to R2, then calls
+   `POST /jobs/:id/upload-complete`.
+2. `/jobs/:id#t=<token>` — polls `GET /jobs/:id` every 3 s; shows status; has a
    "Delete my upload" button (`DELETE /jobs/:id/upload`).
-3. `/jobs/:id/report` — fetches `report.json` + `map_data.geojson` and renders
-   the report sections.
+3. `/jobs/:id/report#t=<token>` — fetches `report.json` + `map_data.geojson`
+   and renders admixture, lineage TMRCA, haplogroup / population / individual
+   matches (each individual linked to its source article by DOI), a Leaflet map of match locations (`MatchMap.tsx`) and a PCA scatter
+   (`PcaChart.tsx`).
 
-## Known backend follow-ups
+The access token is sent as `X-Job-Token` (`src/lib/jobToken.ts`). It lives in
+the URL fragment, which is never sent to servers, and in localStorage, so the
+links can be bookmarked and shared.
 
-- **`POST /jobs/:id/upload-complete` does not exist yet.** After the file `PUT`
-  succeeds, the job stays in status `uploading`. `api.markUploadComplete()`
-  calls this route and swallows a 404 as a known-pending gap (logged as a
-  warning). Until the backend implements it, the status page will sit on
-  `uploading`. See the `TODO(backend)` comment in `src/api/client.ts`.
+## Security headers
 
-## Placeholders (intentionally incomplete)
-
-- **Map** (`MapPlaceholder.tsx`) — renders a react-leaflet map with OSM tiles
-  and loads `map_data.geojson`, but does not yet plot features as markers.
-- **PCA** (`PcaPlaceholder.tsx`) — static "coming soon" card; PCA output is
-  currently empty in reports.
+The build emits `dist/_headers` (CSP and other security headers for Cloudflare
+Pages) from a plugin in `vite.config.ts`. The CSP's `connect-src` is derived
+from `VITE_API_BASE_URL`, so the two can't drift apart.
 
 ## Deploy (Cloudflare Pages)
 
-Build command `npm run build`, output directory `dist`. Set
-`VITE_API_BASE_URL` to the deployed Worker URL as a Pages build-time env var.
-This is an SPA, so configure a catch-all rewrite to `/index.html` for client
-routing.
+Direct upload to the `kinection` Pages project. `VITE_API_BASE_URL` **must** be
+set at build time: without it the bundle and CSP point at `localhost:8787`.
+
+```bash
+VITE_API_BASE_URL=https://<your-worker>.workers.dev npm run build
+npx wrangler pages deploy dist --project-name kinection --branch main
+```
+
+`public/_redirects` provides the SPA catch-all rewrite to `/index.html`.

@@ -1,9 +1,13 @@
-import { useEffect, useState } from 'react'
+import { Suspense, lazy, useEffect, useState } from 'react'
 import { BrowserRouter, Link, Route, Routes } from 'react-router-dom'
 import { api } from '@/api/client'
 import { UploadPage } from '@/pages/UploadPage'
 import { StatusPage } from '@/pages/StatusPage'
-import { ReportPage } from '@/pages/ReportPage'
+
+// The report page pulls in Leaflet + Recharts; load it only when needed.
+const ReportPage = lazy(() =>
+  import('@/pages/ReportPage').then((m) => ({ default: m.ReportPage })),
+)
 import type { DatasetVersion } from '@/types/api'
 
 function useDatasetVersion() {
@@ -66,7 +70,27 @@ export default function App() {
         <Routes>
           <Route path="/" element={<UploadPage />} />
           <Route path="/jobs/:id" element={<StatusPage />} />
-          <Route path="/jobs/:id/report" element={<ReportPage />} />
+          <Route
+            path="/jobs/:id/report"
+            element={
+              <Suspense
+                fallback={<p className="text-sm text-muted-foreground">Loading report…</p>}
+              >
+                <ReportPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="*"
+            element={
+              <div className="mx-auto max-w-xl space-y-2">
+                <h1 className="text-lg font-semibold">Page not found</h1>
+                <Link to="/" className="text-sm underline-offset-4 hover:underline">
+                  ← Upload a DNA file
+                </Link>
+              </div>
+            }
+          />
         </Routes>
       </Layout>
     </BrowserRouter>

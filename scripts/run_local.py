@@ -1,25 +1,19 @@
 """
 Run the Kinection analysis pipeline locally for a single individual.
 
-Reads AADR reference data from R2 (so you don't need 7 GB locally) but
-keeps every analysis output on local disk. Nothing is written to
-Cloudflare R2 or D1, and the Worker API is not contacted.
+Every output stays on local disk: nothing is written to Cloudflare R2 or D1
+and the Worker API is never contacted. The AADR reference is read from
+data/input_data/ if a complete, non-empty copy is there; otherwise it is
+streamed read-only from R2 (needs R2 credentials in .env).
 
 Usage:
-  python scripts/run_local.py                           # uses default DNA path
-  python scripts/run_local.py --dna PATH                # specify DNA file
-  python scripts/run_local.py --dna PATH --label NAME   # name the report
+  python scripts/run_local.py --dna PATH                # label defaults to "run"
+  python scripts/run_local.py --dna PATH --label NAME
 
-Requirements:
-  - .env populated with R2 credentials (R2 is used as a read-only source for AADR)
-  - AADR uploaded to R2 (run scripts/update_aadr.py first if not already done)
-
-Output:
-  output/step1_<label>/    — step 1 outputs (overlap, encoded genotypes, summary)
-  output/step2_<label>/    — step 2 outputs (haplogroup assignments, matches)
-  output/step3_<label>/    — step 3 outputs (distances, PCA, population matches)
-  output/step1_5_<label>/  — step 1.5 outputs (admixture decomposition)
-  output/report_<label>.md — combined human-readable report
+Output (per label):
+  output/step1_<label>/ … output/step1_6_<label>/   per-step outputs
+  output/step1_6_<label>/report.json                 structured report (same as web)
+  output/report_<label>.md                           combined human-readable report
 """
 from __future__ import annotations
 
@@ -36,13 +30,17 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 OUTPUT = ROOT / "output"
 
+sys.path.insert(0, str(SCRIPTS))
+from utils.parsers import resolve_local_aadr  # noqa: E402
+from utils.pipeline import STEPS  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Pipeline orchestration
 # ---------------------------------------------------------------------------
 
 def run_step(script: str, env: dict) -> None:
-    """Run one pipeline step as a subprocess. Raises if it fails."""
+    """Run one pipeline step as a subprocess; exit if it fails."""
     print(f"\n{'=' * 70}")
     print(f"  Running {script}")
     print(f"{'=' * 70}")
@@ -73,8 +71,19 @@ def read_text(path: Path) -> str | None:
         return None
 
 
+def embed_section(lines: list[str], title: str, body: str | None) -> None:
+    """Append a '## title' section containing a step's Markdown report with
+    its own H1 dropped so it nests cleanly."""
+    lines += [f"## {title}", ""]
+    if body:
+        lines.append("\n".join(l for l in body.splitlines() if not l.startswith("# ")).strip())
+    else:
+        lines.append("_Report not available._")
+    lines += ["", "---", ""]
+
+
 def build_report(label: str, run_started: datetime) -> str:
-    """Combine step 1/2/3 outputs into a single Markdown report."""
+    """Combine the per-step outputs into a single Markdown report."""
     step1_summary = read_json(OUTPUT / f"step1_{label}" / "step1_summary.json")
     step2_y       = read_json(OUTPUT / f"step2_{label}" / "ydna_haplogroup.json")
     step2_mt      = read_json(OUTPUT / f"step2_{label}" / "mtdna_haplogroup.json")
@@ -145,7 +154,7 @@ def build_report(label: str, run_started: datetime) -> str:
     lines.append("")
 
     # ── Step 1 ────────────────────────────────────────────────────────
-    lines.append("## Step 1 — Data Parsing and Harmonisation")
+    lines.append("## Step 1.1 — Data Parsing and Harmonisation")
     lines.append("")
     if step1_summary:
         lines.append("Full statistics:")
@@ -158,74 +167,16 @@ def build_report(label: str, run_started: datetime) -> str:
     lines.append("---")
     lines.append("")
 
-    # ── Step 2 ────────────────────────────────────────────────────────
-    lines.append("## Step 2 — Haplogroup Assignment")
-    lines.append("")
-    if step2_report:
-        # Drop the first H1 from the embedded report so it nests cleanly
-        body = "\n".join(
-            line for line in step2_report.splitlines()
-            if not line.startswith("# ")
-        )
-        lines.append(body.strip())
-    else:
-        lines.append("_Step 2 report not available._")
-    lines.append("")
-    lines.append("---")
-    lines.append("")
+    embed_section(lines, "Step 1.2 — Haplogroup Assignment", step2_report)
 
-    # ── Step 3 ────────────────────────────────────────────────────────
-    lines.append("## Step 3 — Genome-wide Similarity and PCA")
-    lines.append("")
-    if step3_report:
-        body = "\n".join(
-            line for line in step3_report.splitlines()
-            if not line.startswith("# ")
-        )
-        lines.append(body.strip())
-    else:
-        lines.append("_Step 3 report not available._")
-    lines.append("")
-
+    # PCA variance is stored as {"PC1": fraction, ...}
+    step3_body = step3_report
     if pca_variance:
-        lines.append("**PCA variance explained:**")
-        evals = pca_variance.get("eigenvalues", [])
-        for i, ev in enumerate(evals[:10], start=1):
-            lines.append(f"- PC{i}: {ev:.2%}")
-        lines.append("")
-
-    lines.append("---")
-    lines.append("")
-
-    # ── Step 1.4 ──────────────────────────────────────────────────────
-    lines.append("## Step 1.4 — TMRCA Estimation (Y-DNA)")
-    lines.append("")
-    if tmrca_report:
-        body = "\n".join(
-            line for line in tmrca_report.splitlines()
-            if not line.startswith("# ")
-        )
-        lines.append(body.strip())
-    else:
-        lines.append("_Step 1.4 report not available._")
-    lines.append("")
-    lines.append("---")
-    lines.append("")
-
-    # ── Step 1.5 ──────────────────────────────────────────────────────
-    lines.append("## Step 1.5 — Admixture Decomposition")
-    lines.append("")
-    if admix_report:
-        body = "\n".join(
-            line for line in admix_report.splitlines()
-            if not line.startswith("# ")
-        )
-        lines.append(body.strip())
-    else:
-        lines.append("_Step 1.5 report not available._")
-    lines.append("")
-    lines.append("---")
-    lines.append("")
+        pcs = "\n".join(f"- {pc}: {v:.2%}" for pc, v in list(pca_variance.items())[:10])
+        step3_body = f"{step3_report or ''}\n\n**PCA variance explained:**\n{pcs}"
+    embed_section(lines, "Step 1.3 — Genome-wide Similarity and PCA", step3_body)
+    embed_section(lines, "Step 1.4 — TMRCA Estimation", tmrca_report)
+    embed_section(lines, "Step 1.5 — Admixture Decomposition", admix_report)
     lines.append("## How to read this")
     lines.append("")
     lines.append("See [`docs/SCIENCE.md`](../docs/SCIENCE.md) for plain-English explanations "
@@ -256,59 +207,49 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    # Verify .env has R2 credentials before starting a 10+ minute pipeline
-    missing = [v for v in (
-        "R2_ENDPOINT_URL", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"
-    ) if not os.environ.get(v)]
-    if missing:
-        # python-dotenv autoloads .env when imported by r2_client; mimic that here
+    dna_path = Path(args.dna).expanduser().resolve()
+    if not dna_path.exists():
+        sys.exit(f"DNA file not found: {dna_path}")
+
+    # Use a local AADR copy only if every file is present and non-empty
+    # (iCloud-offloaded placeholders are 0 bytes); otherwise stream from R2.
+    try:
+        resolve_local_aadr(ROOT / "data" / "input_data")
+        have_local_aadr = True
+    except FileNotFoundError:
+        have_local_aadr = False
+
+    if not have_local_aadr:
         try:
             from dotenv import load_dotenv
             load_dotenv(ROOT / ".env")
-            missing = [v for v in missing if not os.environ.get(v)]
         except ImportError:
             pass
-    if missing:
-        sys.exit(f"Missing R2 credentials in environment: {missing}. "
-                 f"Populate .env from .env.example.")
+        missing = [v for v in ("R2_ENDPOINT_URL", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
+                   if not os.environ.get(v)]
+        if missing:
+            sys.exit(f"No complete local AADR copy and missing R2 credentials {missing}. "
+                     f"Populate .env from .env.example.")
 
     run_started = datetime.now()
     job_label = f"local-{run_started:%Y%m%d-%H%M%S}"
-
-    # Auto-detect whether AADR is available on local disk. If so, use local
-    # files (faster, fully offline, no R2 access at all). Otherwise read
-    # from R2 via HTTP range requests.
-    aadr_local = ROOT / "data" / "input_data"
-    have_local_aadr = all(
-        any(aadr_local.glob(f"v*_1240k_public.{ext}")) or
-        any(aadr_local.glob(f"v*.1240K.aadr.PUB.{ext}"))
-        for ext in ("geno", "ind", "anno")
-    )
-
     env = {
         **os.environ,
         "LOCAL_OUTPUTS": "1",
         "JOB_ID": job_label,
         "USE_R2": "0" if have_local_aadr else "1",
         "OUTPUT_LABEL": args.label,
+        "MODERN_DNA": str(dna_path),
     }
-    dna_path = Path(args.dna).expanduser().resolve()
-    if not dna_path.exists():
-        sys.exit(f"DNA file not found: {dna_path}")
-    env["MODERN_DNA"] = str(dna_path)
 
     print(f"Job label   : {job_label}")
     print(f"DNA file    : {env['MODERN_DNA']}")
     print(f"AADR source : {'local disk (no R2 access)' if have_local_aadr else 'R2 (read-only)'}")
-    print(f"Outputs     : local only (no Cloudflare writes)")
+    print("Outputs     : local only (no Cloudflare writes)")
 
     t0 = time.time()
-    run_step("step1_parse_harmonise.py", env)
-    run_step("step2_haplogroup.py", env)
-    run_step("step3_similarity_pca.py", env)
-    run_step("step1_4_tmrca.py", env)
-    run_step("step1_5_admixture.py", env)
-    run_step("step1_6_synthesis.py", env)
+    for _, script in STEPS:
+        run_step(script, env)
     elapsed = time.time() - t0
 
     # Build combined report
