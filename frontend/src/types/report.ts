@@ -145,6 +145,8 @@ export interface Pca {
 }
 
 export interface Report {
+  /** True only for the bundled synthetic sample report. */
+  is_sample?: boolean
   label: string
   generated_at: string
   schema_version: string
@@ -157,14 +159,4 @@ export interface Report {
   top_individual_matches: IndividualMatch[]
   pca: Pca
   anomalies: string[]
-}
-
-// map_data.geojson is a standard GeoJSON FeatureCollection — typed loosely.
-export interface GeoJsonFeatureCollection {
-  type: 'FeatureCollection'
-  features: Array<{
-    type: 'Feature'
-    geometry: { type: string; coordinates: unknown }
-    properties: Record<string, unknown>
-  }>
 }
