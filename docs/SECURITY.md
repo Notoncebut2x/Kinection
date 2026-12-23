@@ -59,13 +59,13 @@ R2 access keys and `COMPUTE_API_KEY` were exposed in a shared chat session durin
 
 ### 6. Per-SNP genotypes no longer published to R2 (2026-12, ADR-0018)
 
-**Status:** Fixed in code. **Needs** a Worker redeploy and a one-time R2 cleanup.
+**Status:** Fixed and deployed 2026-12-23.
 
 Before this fix, daemon runs uploaded every step's intermediates to `outputs/<job>/`, including `snp_overlap.tsv` (the user's alleles at ~400k SNPs) and the encoded genotype array. They were never deleted, and `GET /jobs/:id/results/:filename` served any file under that prefix to anyone holding the job UUID. Now:
 
 - The daemon runs all steps with `LOCAL_OUTPUTS=1`. Only `report.json` and `map_data.geojson` are uploaded, and the local per-job output dirs are deleted afterwards.
 - The Worker serves only `report.json` and `map_data.geojson`; any other filename returns 404.
-- **To do once:** redeploy the Worker (`cd workers/api && npx wrangler deploy`), then delete every object under `outputs/*/` except `report.json` and `map_data.geojson` for jobs run before this change.
+- **Done 2026-12-23:** Worker redeployed, and the one-time R2 cleanup deleted 89 pre-existing intermediates (including `snp_overlap.tsv` and encoded genotype arrays) across 6 jobs. Only `report.json` and `map_data.geojson` remain under `outputs/`.
 
 ---
 

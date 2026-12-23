@@ -378,7 +378,7 @@ Treat the raw modern-individual file as the most sensitive object in the system.
 
 What's left, in priority order:
 
-0. **Deploy the hardening.** Apply the D1 migration, deploy the Worker and frontend, and purge pre-ADR-0018 intermediates from R2 `outputs/*/` (see SECURITY.md item 6).
+0. ~~**Deploy the hardening.**~~ ✅ 2026-12-23. D1 migration applied, Worker and frontend deployed, old R2 intermediates purged, live smoke test passed (tokens, CORS, headers/CSP, legacy links still work).
 1. **Retention + privacy notice (SECURITY.md O6/O7).** Choose how long reports are kept and publish a privacy notice. These are policy decisions; the reaper can enforce retention in a few lines once a period is chosen.
 2. ~~**Y-DNA SNP→tree resolution.**~~ ✅ 2026-12-23. Ancient Y calls in SNP notation (`R-M269`) used to be stripped to `R`, which never reached the 2-character match threshold, so about 10,300 of the ~11,600 Y-called ancient males could never match. Matching now uses AADR's own ISOGG-notation column (`R1b1a1b`), which needs no external map. 11,236 are now placeable; the remainder are basal paragroups (`CT`, `BT`, `IJ`). Display still shows the original call. Caveat: AADR's ISOGG names follow ISOGG v15.73, while `scripts/data/ydna_markers.json` may use a different tree version, so deep names can drift between versions.
 3. **Host the compute.** Containerise the daemon and run it on Cloudflare Containers or a scale-to-zero runner (Fly Machines / Cloud Run), so no operator machine needs to stay on.
