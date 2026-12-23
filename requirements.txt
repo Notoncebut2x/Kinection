@@ -4,7 +4,7 @@ numpy>=2.0
 scipy>=1.13
 scikit-learn>=1.5     # PCA in step 3 (falls back to numpy SVD if absent)
 boto3>=1.34           # R2 (S3-compatible) access
-requests>=2.31        # daemon -> Worker API
+requests>=2.34.2        # daemon -> Worker API
 python-dotenv>=1.0    # loads .env
 
 # Tests
