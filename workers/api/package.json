@@ -11,7 +11,7 @@
     "aws4fetch": "^1.0.20"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20240924.0",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "typescript": "^5.5.4",
     "wrangler": "^3.78.0"
   }
