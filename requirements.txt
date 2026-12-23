@@ -8,4 +8,4 @@ requests>=2.31        # daemon -> Worker API
 python-dotenv>=1.0    # loads .env
 
 # Tests
-pytest>=8.0
+pytest>=9.2.0
