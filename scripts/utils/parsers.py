@@ -138,6 +138,57 @@ class Individual:
 
 _ISOGG_NOTATION = re.compile(r"^[A-T][0-9a-z]*$")
 
+_DOI = re.compile(r"^10\.\d{4,9}/\S+$")
+_YEAR_SUFFIX = re.compile(r"((?:19|20)\d{2})[a-z]?$")
+_NAME_PARTICLES = {"dela": "de la", "delos": "de los", "de": "de", "vanden": "van den",
+                   "vander": "van der", "van": "van", "von": "von", "da": "da", "di": "di"}
+
+
+def doi_url(raw: str) -> str:
+    """Normalise an AADR DOI cell to https://doi.org/<doi>; '' if it isn't one.
+
+    Only well-formed DOIs are returned, so the value is always safe to use
+    as a link target."""
+    v = (raw or "").strip()
+    for prefix in ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "doi:"):
+        if v.lower().startswith(prefix):
+            v = v[len(prefix):]
+            break
+    return f"https://doi.org/{v}" if _DOI.match(v) else ""
+
+
+def format_citation(code: str) -> str:
+    """'MathiesonReichNature2018' → 'Mathieson et al. 2018'.
+
+    AADR paper codes are FirstAuthor + LastAuthor + Journal + Year. Handles
+    accented capitals, hyphenated surnames and lowercase particles
+    ('delaFuente…' → 'de la Fuente'). Falls back to the raw code."""
+    code = (code or "").strip()
+    if not code or code.lower().startswith("unpublished"):
+        return "Unpublished" if code else ""
+    i = 0
+    while i < len(code) and code[i].islower():
+        i += 1
+    particle = code[:i]
+    if i >= len(code) or not code[i].isupper():
+        return code
+    j = i + 1
+    while j < len(code):
+        ch = code[j]
+        if ch.islower() or ch in "'’":
+            j += 1
+        elif ch == "-" and j + 1 < len(code) and code[j + 1].isupper():
+            j += 2
+        else:
+            break
+    if particle and particle not in _NAME_PARTICLES:
+        return code
+    surname = code[i:j]
+    if particle:
+        surname = f"{_NAME_PARTICLES[particle]} {surname}"
+    year = _YEAR_SUFFIX.search(code)
+    return f"{surname} et al. {year.group(1)}" if year else f"{surname} et al."
+
 
 def _is_y_call(call: str) -> bool:
     return bool(call) and call not in ("..", "") and not call.lower().startswith("n/a")
@@ -161,6 +212,18 @@ class AnnoRecord:
     mtdna_haplogroup: str
     snps_1240k: int | None      # SNPs hit on 1240k autosomal set
     assessment: str
+    publication: str = ""       # AADR paper code, e.g. 'MathiesonReichNature2018'
+    publication_doi: str = ""   # DOI of the paper whose data AADR uses
+
+    @property
+    def publication_url(self) -> str:
+        """https://doi.org/… link for the source paper, or '' if none."""
+        return doi_url(self.publication_doi)
+
+    @property
+    def publication_citation(self) -> str:
+        """Short human citation, e.g. 'Mathieson et al. 2018'."""
+        return format_citation(self.publication)
 
     @property
     def date_ce(self) -> float | None:
@@ -472,6 +535,8 @@ _ANNO_COLUMN_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     ("mtdna_haplogroup", ("mtdna haplogroup",)),      # not "mtDNA coverage"/"mtDNA match"
     ("snps_1240k",       ("snps hit on autosomal targets", "1240k")),  # the 1240k panel, not 2M/HO
     ("assessment",       ("assessment",)),            # "ASSESSMENT" wins over "ASSESSMENT WARNINGS" (earlier col)
+    ("publication",      ("publication abbreviation",)),  # not "First publication"
+    ("publication_doi",  ("doi for publication",)),
 ]
 
 
@@ -570,6 +635,8 @@ def parse_anno_file(path: Path) -> dict[str, AnnoRecord]:
                 mtdna_haplogroup=get("mtdna_haplogroup"),
                 snps_1240k=_safe_int(get("snps_1240k")),
                 assessment=_normalize_assessment(get("assessment")),
+                publication=get("publication"),
+                publication_doi=get("publication_doi"),
             )
             records[genetic_id] = rec
 

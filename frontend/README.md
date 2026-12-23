@@ -40,7 +40,7 @@ If unset, the client defaults to `http://localhost:8787` (local Worker dev).
    "Delete my upload" button (`DELETE /jobs/:id/upload`).
 3. `/jobs/:id/report#t=<token>` — fetches `report.json` + `map_data.geojson`
    and renders admixture, lineage TMRCA, haplogroup / population / individual
-   matches, a Leaflet map of match locations (`MatchMap.tsx`) and a PCA scatter
+   matches (each individual linked to its source article by DOI), a Leaflet map of match locations (`MatchMap.tsx`) and a PCA scatter
    (`PcaChart.tsx`).
 
 The access token is sent as `X-Job-Token` (`src/lib/jobToken.ts`). It lives in

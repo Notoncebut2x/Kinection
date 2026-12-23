@@ -97,6 +97,16 @@ export interface PopulationMatch {
   lon: number
 }
 
+/** Source paper for an ancient individual (from the AADR .anno). */
+export interface Publication {
+  /** Short citation, e.g. "Mathieson et al. 2018". */
+  citation: string
+  /** AADR paper code, e.g. "MathiesonReichNature2018". */
+  code: string
+  /** https://doi.org/… link, or null when AADR records no DOI. */
+  url: string | null
+}
+
 export interface IndividualMatch {
   genetic_id: string
   population: string
@@ -111,6 +121,8 @@ export interface IndividualMatch {
   snps_compared: number
   asd: number
   rank: number
+  /** Absent in reports generated before publication links were added. */
+  publication?: Publication | null
 }
 
 export interface PcaPoint {

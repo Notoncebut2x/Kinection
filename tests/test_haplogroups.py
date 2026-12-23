@@ -53,3 +53,34 @@ def test_wilson_upper_prefers_more_evidence():
     assert wilson_upper(0.0, 300) < wilson_upper(0.05, 300)
     assert wilson_upper(0.02, 400) < wilson_upper(0.0, 10)   # strong low beats weak zero
     assert wilson_upper(0.5, 0) == 1.0
+
+
+@pytest.mark.parametrize("code, citation", [
+    ("MathiesonReichNature2018", "Mathieson et al. 2018"),
+    ("Byrska-BishopZodyCell2022", "Byrska-Bishop et al. 2022"),
+    ("ŽegaracBurgerSciRep2021", "Žegarac et al. 2021"),
+    ("KrzewińskaGötherströmSciAdv2018", "Krzewińska et al. 2018"),
+    ("delaFuenteMoragaPNAS2018", "de la Fuente et al. 2018"),
+    ("vandenBrinkReichLevant2017", "van den Brink et al. 2017"),
+    ("StolarekFiglerowiczGenomeBiol", "Stolarek et al."),
+    ("Unpublished", "Unpublished"),
+    ("", ""),
+])
+def test_format_citation(code, citation):
+    from scripts.utils.parsers import format_citation
+    assert format_citation(code) == citation
+
+
+@pytest.mark.parametrize("raw, url", [
+    ("https://doi.org/10.1038/nature25778", "https://doi.org/10.1038/nature25778"),
+    ("https://doi.org/10.1038/s41586-025-08913-3 ", "https://doi.org/10.1038/s41586-025-08913-3"),
+    ("10.1016/j.cell.2021.03.039", "https://doi.org/10.1016/j.cell.2021.03.039"),
+    ("doi:10.1126/science.aav1002", "https://doi.org/10.1126/science.aav1002"),
+    ("No electronic version", ""),
+    ("..", ""),
+    ("javascript:alert(1)", ""),
+    ("https://evil.example/10.1/x", ""),
+])
+def test_doi_url(raw, url):
+    from scripts.utils.parsers import doi_url
+    assert doi_url(raw) == url

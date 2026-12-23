@@ -158,6 +158,32 @@ def build_pca_section(rows: list[dict], variance: dict, top_populations: set[str
 # Build structured report
 # ---------------------------------------------------------------------------
 
+def load_publications(genetic_ids: set[str]) -> dict[str, dict]:
+    """Source paper for each ancient individual, from the AADR .anno.
+
+    Returns {genetic_id: {"citation", "code", "url"}}; "url" is a
+    https://doi.org/ link or null. Individuals without a recorded paper are
+    omitted. A missing .anno degrades to no citations, never a failed report.
+    """
+    from utils.parsers import parse_anno_file
+    try:
+        anno = parse_anno_file(pipeline.reference_paths("anno")["anno"])
+    except Exception as e:  # noqa: BLE001 — citations are optional
+        log.warning("Could not load .anno for publication links: %s", e)
+        return {}
+    out = {}
+    for gid in genetic_ids:
+        rec = anno.get(gid)
+        if rec is None or not rec.publication:
+            continue
+        out[gid] = {
+            "citation": rec.publication_citation,
+            "code":     rec.publication,
+            "url":      rec.publication_url or None,
+        }
+    return out
+
+
 def build_report() -> dict[str, Any]:
     step1   = read_json(OUT1   / "step1_summary.json")             or {}
     ydna    = read_json(OUT2   / "ydna_haplogroup.json")           or {}
@@ -192,8 +218,10 @@ def build_report() -> dict[str, Any]:
         })
     indiv_matches.sort(key=lambda x: x["asd"])
     indiv_top = indiv_matches[:N_TOP_INDIVIDUAL_MATCHES]
+    publications = load_publications({m["genetic_id"] for m in indiv_top})
     for rank, m in enumerate(indiv_top, start=1):
         m["rank"] = rank
+        m["publication"] = publications.get(m["genetic_id"])
 
     # Top population matches
     pop_rows = read_tsv_rows(OUT3 / "population_distances.tsv")
