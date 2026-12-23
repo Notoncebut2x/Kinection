@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, ApiError } from '@/api/client'
+import { tokenFragment } from '@/lib/jobToken'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -52,6 +53,13 @@ export function StatusPage() {
         timer.current = window.setTimeout(poll, POLL_MS)
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        // Unknown job or missing/wrong access key — polling won't fix it.
+        setError(
+          'Job not found. Check that you opened the full link, including the part after “#”.',
+        )
+        return
+      }
       const msg =
         err instanceof ApiError
           ? `Could not load job (${err.status}): ${err.message}`
@@ -125,15 +133,23 @@ export function StatusPage() {
 
               {status === 'uploading' ? (
                 <p className="rounded-md bg-muted p-3 text-xs text-muted-foreground">
-                  Note: the job may sit in “uploading” until the backend
-                  upload-complete route is implemented (see README).
+                  Waiting for the upload to finish. Uploads that never
+                  complete are removed automatically after 24 hours.
+                </p>
+              ) : null}
+
+              {IN_PROGRESS.includes(status as JobStatus) ? (
+                <p className="text-xs text-muted-foreground">
+                  Bookmark this page to come back later. The link contains a
+                  private access key, so share it only with people who should
+                  see your results.
                 </p>
               ) : null}
 
               {status === 'complete' ? (
                 <div className="space-y-3">
                   <p className="text-sm">Your report is ready.</p>
-                  <Button onClick={() => navigate(`/jobs/${id}/report`)}>
+                  <Button onClick={() => navigate(`/jobs/${id}/report${tokenFragment(id!)}`)}>
                     View report
                   </Button>
                 </div>

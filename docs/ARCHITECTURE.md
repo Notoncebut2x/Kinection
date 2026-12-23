@@ -11,36 +11,30 @@ For an introduction to the *science* the system performs, see [`SCIENCE.md`](SCI
 
 ## 1. System Overview
 
-Kinection compares a user's personal AncestryDNA file against the Allen Ancient DNA Resource (AADR) — a curated dataset of ~19,000 ancient human genomes — and produces a report describing how the user's DNA relates to those ancient populations.
+Kinection compares a user's raw consumer DNA file (AncestryDNA or 23andMe) against the Allen Ancient DNA Resource (AADR) — ~23,000 ancient genomes in v66 — and produces a report describing how the user's DNA relates to those ancient populations.
 
 ```
-                                ┌─────────────────────────┐
-                                │   Cloudflare (cloud)    │
-                                │                         │
-   ┌────────────┐    POST /jobs │   ┌─────────────────┐   │
-   │ Web client ├──────────────►│   │ Workers API     │   │
-   │ (browser)  │   GET /jobs   │   │ (TypeScript)    │   │
-   └────────────┘◄──────────────┤   └────┬────────────┘   │
-                                │        │                │
-                                │   ┌────▼────┐  ┌─────┐  │
-                                │   │   D1    │  │ R2  │  │
-                                │   │ (jobs)  │  │ AADR│  │
-                                │   └────┬────┘  │ outs│  │
-                                │        │       └──▲──┘  │
-                                └────────┼──────────┼─────┘
-                                         │ poll     │ read AADR / write results
-   ┌─────────────────────────────────────┼──────────┼──┐
-   │ User's machine                      │          │  │
-   │                                     ▼          │  │
-   │   ┌──────────────────┐  ┌───────────────────┐  │  │
-   │   │ DNA file (local) ├─►│ Python daemon +   ├──┘  │
-   │   │ AncestryDNA.txt  │  │ analysis pipeline │     │
-   │   └──────────────────┘  └───────────────────┘     │
-   │                                                    │
-   └────────────────────────────────────────────────────┘
+ ┌────────────────────┐  POST /uploads/url, GET /jobs/:id,  ┌──────────────────────────────┐
+ │ Browser            │  GET /jobs/:id/results/*            │ Cloudflare                   │
+ │ kinection.pages.dev├────────────────────────────────────►│  Worker API ──► D1 (jobs,    │
+ │ (React SPA)        │  X-Job-Token                        │      │          receipts,    │
+ │                    │                                     │      │          audit_log)   │
+ │                    │  PUT raw file (presigned URL)       │      ▼                       │
+ │                    ├────────────────────────────────────►│  R2: uploads/<id>/raw.txt    │
+ └────────────────────┘                                     │      dataset/v66/… (AADR)    │
+                                                            │      outputs/<id>/report.json│
+                                                            │  Cron: daily reaper          │
+                                                            └──────────────▲───────────────┘
+                                                                           │ poll jobs (Bearer),
+                                                                           │ fetch upload, stream
+ ┌──────────────────────────────────────────────────┐                      │ AADR, publish report,
+ │ Compute host (operator's machine)                │                      │ delete upload
+ │  scripts/daemon.py → steps 1.1 … 1.6             ├──────────────────────┘
+ │  intermediates + AADR metadata cache stay local  │
+ └──────────────────────────────────────────────────┘
 ```
 
-The split between **cloud** (Cloudflare) and **local** (the user's machine) is deliberate: personal DNA never leaves the user's machine. Only derived analysis outputs are stored in the cloud, and only under an opaque job ID.
+The raw file exists in the cloud only between the browser's upload and the daemon's verified delete (or the reaper's, 24 h at most). Intermediates containing per-SNP genotypes never leave the compute host. The only persistent per-job artefacts are `report.json` and `map_data.geojson`, readable only with the job's access token.
 
 ---
 
@@ -56,11 +50,16 @@ A stateless HTTP API at the edge. It is the only public-facing component.
 | Method | Path | Auth | Caller | Purpose |
 |---|---|---|---|---|
 | `GET` | `/dataset/version` | — | Web client | Current AADR version (KV-cached) |
-| `POST` | `/jobs` | — | Web client | Create a new analysis job |
+| `POST` | `/uploads/url` | — (rate-limited per IP) | Web client | Create a job; returns a presigned R2 PUT URL and the job's **access token** (shown once) |
+| `POST` | `/jobs/:id/upload-complete` | job token | Web client | Verify the upload landed (and its size), `uploading` → `queued` |
+| `GET` | `/jobs/:id` | job token or Bearer | Web client | Read job status |
+| `GET` | `/jobs/:id/results/report.json`, `…/map_data.geojson` | job token or Bearer | Web client | The only two result files served |
+| `DELETE` | `/jobs/:id/upload` | job token | Web client | Delete the raw upload now (with receipt) and abort the job |
 | `GET` | `/jobs?status=queued` | Bearer | Daemon | Poll for pending jobs |
-| `GET` | `/jobs/:id` | — | Web client | Read job status |
-| `PATCH` | `/jobs/:id/status` | Bearer | Daemon | Report progress / completion |
-| `GET` | `/jobs/:id/results/:filename` | — | Web client | Download a result file |
+| `PATCH` | `/jobs/:id/status` | Bearer | Daemon | Legal transitions only: queued→processing (atomic claim), processing→complete/failed |
+| `POST` | `/jobs/:id/deletion_receipt` | Bearer | Daemon | Record a verified raw-file deletion |
+
+Every response carries security headers, and CORS is limited to `ALLOWED_ORIGINS`. A **Cron Trigger** runs `runReaper` daily. It deletes raw uploads older than 24 h (with receipts), removes orphaned `uploads/` objects, and fails jobs stuck in `processing` for over 6 h. Job tokens are 256-bit random values; D1 stores only their SHA-256 ([ADR-0019](decisions/0019-job-access-tokens.md)).
 
 Bindings (declared in `wrangler.toml`):
 
@@ -68,6 +67,8 @@ Bindings (declared in `wrangler.toml`):
 - `env.DB` — `kinection` D1 database
 - `env.MARKER_CACHE` — KV namespace (reserved; not yet used)
 - `env.COMPUTE_API_KEY` — shared secret for daemon authentication (set via `wrangler secret put`)
+- `env.ALLOWED_ORIGINS` — CORS allow-list (`[vars]`)
+- D1 changes after the base `schema.sql` live in `workers/api/migrations/` (`wrangler d1 migrations apply kinection --remote`)
 
 ### 2.2 D1 — Job state (SQLite at the edge)
 
@@ -98,34 +99,32 @@ dataset/v66/v66.1240K.aadr.PUB.snp         ← SNP positions
 dataset/v66/v66.1240K.aadr.PUB.anno        ← annotation
 dataset/current_version.json               ← which AADR version is current
 
-outputs/<job-id>/snp_overlap.tsv           ← step 1 outputs
-outputs/<job-id>/step1_summary.json
-outputs/<job-id>/haplogroup_report.md      ← step 2 outputs
-outputs/<job-id>/ydna_haplogroup.json
-outputs/<job-id>/mtdna_haplogroup.json
-outputs/<job-id>/top_matches_report.md     ← step 3 outputs
-outputs/<job-id>/pairwise_distances.tsv
-outputs/<job-id>/pca_coordinates.tsv
+outputs/<job-id>/report.json               ← step 1.6, served to the frontend
+outputs/<job-id>/map_data.geojson          ← step 1.6, served to the frontend
+
+uploads/<job-id>/raw.txt                   ← transient: deleted (with receipt) after analysis
 ```
+
+Only the two final report files are published per job. Intermediates (`snp_overlap.tsv`, encoded genotypes, distance tables) stay on the compute machine and are deleted after the job; the Worker serves only `report.json` and `map_data.geojson` ([ADR-0018](decisions/0018-pipeline-efficiency-and-intermediate-privacy.md)). The small AADR metadata files are cached on the compute machine under `data/cache/aadr/<version>/`; the `.geno` is always streamed with range requests.
 
 R2 was chosen for two reasons: zero egress fees (the AADR `.geno` file is read repeatedly via HTTP range requests) and S3-compatible boto3 access from Python. See [ADR-0011](decisions/0011-cloudflare-r2-geno-storage.md).
 
-**What R2 never stores:** the user's raw DNA file. That is read from the user's local disk at analysis time and stays there.
+**What R2 stores only transiently:** the user's raw DNA file (`uploads/<id>/raw.txt`), between the browser's presigned PUT and the daemon's verified delete. Local-only runs (`run_local.py`) never upload it at all.
 
 ### 2.4a Local-only runner — Python (`scripts/run_local.py`)
 
 A one-shot CLI for running the entire pipeline on a single individual without any Cloudflare *writes*. It:
 
-- Reads AADR reference data from R2 (read-only access — the dataset is public)
-- Sets `USE_R2=1 LOCAL_OUTPUTS=1` so the step scripts skip every R2 upload and read step-to-step handoff files from local disk
+- Uses a complete, non-empty local AADR copy in `data/input_data/` if there is one; otherwise streams it read-only from R2
+- Sets `LOCAL_OUTPUTS=1` so no step ever uploads anything
 - Sets `MODERN_DNA=<path>` so any DNA file can be analysed without renaming
-- Synthesises step1+2+3 outputs into a single `output/report_<label>.md`
+- Runs all six steps and combines their reports into `output/report_<label>.md` (plus the same `report.json` the web app shows, in `output/step1_6_<label>/`)
 
 This is the right tool for personal analysis, ad-hoc experiments, and anything that should not touch the cloud. The daemon below is the production multi-user path.
 
 ### 2.4 Compute daemon — Python (`scripts/daemon.py`)
 
-A long-running process on the user's machine. Polls the Worker API every `POLL_INTERVAL` seconds, claims queued jobs, runs the three-step pipeline, and reports back.
+A long-running process on the operator's machine. Polls the Worker API every `POLL_INTERVAL` seconds, claims queued jobs, runs the six-step pipeline, publishes the report, deletes the raw upload, and reports back.
 
 ```
 loop {
@@ -133,19 +132,23 @@ loop {
   for job in jobs:
     PATCH /jobs/{job.id}/status {status: processing}
     try:
-      run step1, step2, step3 (env: JOB_ID, USE_R2=1)
+      download uploads/{id}/raw.txt → temp file (MODERN_DNA)
+      run steps 1.1 … 1.6 (env: JOB_ID, USE_R2=1, LOCAL_OUTPUTS=1, PUBLISH_REPORT=1)
       PATCH /jobs/{job.id}/status {status: complete}
     except:
       PATCH /jobs/{job.id}/status {status: failed, error: ...}
+    finally:
+      delete raw temp file + local per-job outputs
+      delete uploads/{id}/raw.txt from R2, verify, POST deletion receipt
   sleep POLL_INTERVAL
 }
 ```
 
-The daemon is the *only* component with access to the user's DNA file.
+The daemon is the *only* component that reads the user's DNA file.
 
 ### 2.5 Analysis pipeline — Python (`scripts/step*.py`)
 
-Six sequential steps. Each reads the modern DNA file (via `MODERN_DNA`, set by the daemon to the downloaded upload) and the AADR reference from R2, and writes outputs to R2 under `outputs/<JOB_ID>/`.
+Six sequential steps, run as subprocesses in this order: 1.1 → 1.2 → 1.3 → 1.4 → 1.5 → 1.6 (the order lives in `utils/pipeline.STEPS`). Steps 1.1 and 1.2 read the modern DNA file (`MODERN_DNA`). Every step reads the AADR reference (local disk or R2) and writes to `output/<step>_<OUTPUT_LABEL>/`; later steps read earlier steps' outputs from there. Only step 1.6's `report.json` + `map_data.geojson` are uploaded (daemon only).
 
 | Step | Script | Inputs | Outputs |
 |---|---|---|---|
@@ -157,15 +160,17 @@ Six sequential steps. Each reads the modern DNA file (via `MODERN_DNA`, set by t
 | 1.6 | `step1_6_synthesis.py` | all prior outputs | `report.json` + `map_data.geojson` (→ R2, served to the frontend) |
 
 Shared `scripts/utils/`:
-- `parsers.py` — modern DNA (AncestryDNA + 23andMe, `parse_modern_dna` auto-detect), EIGENSTRAT `.ind`, AADR `.anno` (substring-matched, robust to header drift), palindromic SNP filter
-- `r2_client.py` — boto3-wrapped R2 access; defines the `dataset/v<N>/...` key paths
-- `r2_geno.py` — `R2GenoFile`: reads EIGENSTRAT PACKGENO SNP rows via HTTP range requests, no full download
+- `pipeline.py` — what every step shares: env flags, logging + genotype redaction, AADR access (`reference_paths`, `open_geno`), the `snp_overlap.tsv` loader, step order, output publishing
+- `parsers.py` — modern DNA (AncestryDNA + 23andMe, `parse_modern_dna` auto-detect), EIGENSTRAT `.ind`, AADR `.anno` (substring-matched, robust to header drift), `GenoFile` (local mmap) and the shared vectorised PACKGENO unpacker
+- `r2_client.py` — boto3 R2 access (one cached client per process), dataset-version manifest, AADR metadata cache (`cached_dataset_file`)
+- `r2_geno.py` — `R2GenoFile`: reads PACKGENO SNP rows via HTTP range requests, no full download
+- `r2_delete.py` — delete-and-verify with deletion receipts; `log_redact.py` — genotype redaction filter; `mt_fasta.py` — AADR mt FASTA reader (step 1.4)
 
 > **Geno format note (ADR 0017):** AADR v66 ships the geno in the transposed `tgeno` layout, which is converted once to standard SNP-major PACKEDANCESTRYMAP for R2 (`convert_tgeno_to_packed.py`). The readers decode it MSB-first with a `max(48, ⌈n_indiv/4⌉)`-byte header — corrected from an earlier wrong assumption that silently misread autosomal data.
 
 ### 2.6 AADR updater — Python (`scripts/update_aadr.py`)
 
-Standalone tool. Queries the Harvard Dataverse API for the latest AADR release, streams new files directly from Dataverse into R2 (no local disk), writes a manifest, and patches `r2_client.py` constants. Idempotent — safe to run regularly.
+Standalone tool. Queries the Harvard Dataverse API for the latest AADR release, streams new files directly from Dataverse into R2 (no local disk), and writes the `dataset/current_version.json` manifest that `r2_client.py` reads at runtime. Idempotent — safe to run regularly. **Known gap:** it does not yet convert a `tgeno`-format `.geno` (AADR v66+) to standard packed format; run `convert_tgeno_to_packed.py` and re-upload by hand (ADR 0017).
 
 ```bash
 python scripts/update_aadr.py --check   # report status, no upload
@@ -175,7 +180,7 @@ python scripts/update_aadr.py --force   # re-upload regardless
 
 ### 2.7 Frontend — React + TypeScript SPA (`frontend/`, Cloudflare Pages)
 
-Vite + React + TS single-page app (Tailwind + shadcn-style components), deployed to Cloudflare Pages at **kinection.pages.dev**. Three routes: upload (mints presigned URL → PUTs to R2 → `upload-complete`), status (polls `GET /jobs/:id`), and report (fetches `report.json` + `map_data.geojson`, renders haplogroup badges, admixture chart, TMRCA/match tables). `VITE_API_BASE_URL` is baked in at build time. The map and PCA are placeholders pending the `report.json` PCA wiring.
+Vite + React + TS single-page app (Tailwind + shadcn-style components), deployed to Cloudflare Pages at **kinection.pages.dev**. Three routes: upload (mints presigned URL → PUTs to R2 → `upload-complete`), status (polls `GET /jobs/:id`), and report (fetches `report.json` + `map_data.geojson`, renders haplogroup badges, admixture chart, TMRCA/match tables). The report also includes a Leaflet map of match locations (from `map_data.geojson`) and a PCA scatter of the user projected among high-coverage ancient samples (from `report.json` `pca`). The job access token travels in the URL fragment (`#t=…`) and localStorage. `VITE_API_BASE_URL` is baked in at build time. Security headers and the CSP are emitted at build time as `_headers` (see `vite.config.ts`).
 
 ---
 
@@ -184,7 +189,7 @@ Vite + React + TS single-page app (Tailwind + shadcn-style components), deployed
 ### 3.1 The happy path (one analysis run)
 
 ```
-1. Frontend (kinection.pages.dev) → POST /uploads/url {label, format, sha256, size}
+1. Frontend (kinection.pages.dev) → POST /uploads/url {label, format, sha256, size_bytes}
    Worker → INSERT jobs (status='uploading') + uploads row; mints a short-lived
             presigned R2 PUT URL for uploads/<id>/raw.txt
    Worker → 201 {job_id, upload_url, ...}
@@ -201,8 +206,10 @@ Vite + React + TS single-page app (Tailwind + shadcn-style components), deployed
 5. Daemon downloads uploads/<id>/raw.txt from R2 → sets MODERN_DNA, then runs
    steps 1.1 → 1.2 → 1.3 → 1.4 → 1.5 → 1.6:
    - reads the modern file (auto-detects AncestryDNA vs 23andMe)
-   - reads AADR .ind/.snp/.anno from R2 (small) + streams .geno via range reads
-   - each step writes outputs/<id>/… → R2; step 1.6 writes report.json + map_data.geojson
+   - reads AADR .ind/.snp/.anno from the local cache (fetched from R2 once per
+     AADR version) + streams .geno via range reads
+   - intermediates stay on local disk; step 1.6 uploads report.json +
+     map_data.geojson → R2 outputs/<id>/; local per-job outputs are then removed
 
 6. Daemon → deletes uploads/<id>/raw.txt from R2, verifies HeadObject 404,
    POSTs a deletion receipt (persisted to D1)
@@ -238,7 +245,7 @@ A Cloudflare Queue with a consumer Worker would need to call back into the daemo
 Zero egress fees. The `.geno` file is read repeatedly via byte-range requests during PCA and ASD computation; on S3 that would be expensive. R2 is also S3-compatible so boto3 works unchanged.
 
 **Why pseudo-haploidisation in ASD?**
-The AADR data is pseudo-haploid (one allele per ancient individual due to ancient DNA degradation), while AncestryDNA is diploid. Comparing them directly would introduce a 0.5 bias at heterozygous sites. See [ADR-0003](decisions/0003-pseudo-haploidisation.md).
+The AADR data is pseudo-haploid (one allele per ancient individual due to ancient DNA degradation), while consumer arrays are diploid. The modern sample is compared as if pseudo-haploid. The expected contribution of a het site is exactly 0.5, which step 1.3 computes in closed form rather than by random draws. See [ADR-0003](decisions/0003-pseudo-haploidisation-strategy.md) and [ADR-0018](decisions/0018-pipeline-efficiency-and-intermediate-privacy.md).
 
 **Why exclude palindromic SNPs?**
 A/T and C/G SNPs are ambiguous under strand flips, which are common between SNP arrays. Excluding them prevents subtle systematic errors. See [ADR-0005](decisions/0005-palindromic-snp-exclusion.md).
@@ -304,7 +311,6 @@ See [README.md](../README.md) for the user-facing version.
 
 These are known to be incomplete or under-built:
 
-- **Result URL signing** — `GET /jobs/:id/results/:filename` currently has no rate limit and serves anyone with the job UUID. For a public deployment, this should issue short-lived R2 signed URLs instead of streaming through the Worker.
 - **Daemon parallelism** — the daemon processes one job at a time. Fine for personal use; needs revisiting for multi-user beta.
-- **PII retention** — there is no automatic deletion of job rows in D1 or output files in R2. A retention/cleanup ADR is needed before any public launch.
+- **Report retention** — raw uploads are reaped after 24 h, but job rows and reports are kept indefinitely until a retention period is chosen (SECURITY.md O6); the reaper is where it would be enforced.
 - **Extending KV use** — currently only the version manifest is KV-cached. Y-DNA and mtDNA marker JSONs could also be cached if/when the daemon stops bundling them locally.

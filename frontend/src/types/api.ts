@@ -40,6 +40,8 @@ export interface CreateUploadResponse {
   upload_url: string
   /** Unix seconds at which the presigned URL expires. */
   expires_at: number
+  /** Job access token — returned once; required to read status/results. */
+  access_token: string
 }
 
 /** Response from DELETE /jobs/:id/upload */

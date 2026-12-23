@@ -2,8 +2,8 @@
 """
 Step 1.2 — Haplogroup Assignment
 
-Assigns Y-DNA (paternal) and mtDNA (maternal) haplogroups to Individual 1
-using their AncestryDNA SNP data, then searches the ancient dataset's .anno
+Assigns Y-DNA (paternal) and mtDNA (maternal) haplogroups to the modern
+individual from their raw-DNA SNP calls, then searches the ancient dataset's .anno
 file to find ancient individuals who share or are ancestral to those haplogroups.
 
 Method (mirrors Deep Maniot study):
@@ -14,21 +14,21 @@ Method (mirrors Deep Maniot study):
   - Ancient matching: search .anno haplogroup columns for prefix matches,
     compute phylogenetic proximity score, and rank by closeness + date.
 
-Outputs (written to output/step2/):
-  ydna_haplogroup.json         — Y-DNA haplogroup assignment + evidence
-  mtdna_haplogroup.json        — mtDNA haplogroup assignment + evidence
+Outputs (output/step2_<label>/):
+  ydna_haplogroup.json           — Y-DNA haplogroup assignment + evidence
+  mtdna_haplogroup.json          — mtDNA haplogroup assignment + evidence
   ancient_haplogroup_matches.tsv — ancient individuals sharing haplogroup
-  haplogroup_report.md         — human-readable narrative
+  ydna_distances.tsv / mtdna_distances.tsv — Y / MT allele-sharing distance
+  haplogroup_report.md           — human-readable narrative
 
 Usage:
-    python scripts/step2_haplogroup.py
+    MODERN_DNA=path/to/raw.txt python scripts/step2_haplogroup.py
+    (normally invoked by scripts/run_local.py or scripts/daemon.py)
 """
 
 from __future__ import annotations
 
 import json
-import logging
-import os
 import sys
 import time
 from collections import defaultdict
@@ -36,32 +36,14 @@ from pathlib import Path
 
 import numpy as np
 
-# ---------------------------------------------------------------------------
-# R2 / local mode switch
-# ---------------------------------------------------------------------------
-USE_R2 = os.environ.get('USE_R2', '').lower() in ('1', 'true', 'yes')
-JOB_ID = os.environ.get('JOB_ID', 'dev')
-# When set, do not upload outputs to R2 and read snp_overlap.tsv from local disk.
-LOCAL_OUTPUTS = os.environ.get('LOCAL_OUTPUTS', '').lower() in ('1', 'true', 'yes')
-# Suffix used for output and handoff paths; must match the value used in step 1.
-OUTPUT_LABEL = os.environ.get('OUTPUT_LABEL', 'rn')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from utils import pipeline  # noqa: E402
+from utils.parsers import complement, parse_anno_file, parse_ind_file, parse_modern_dna  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Paths (used in local mode; ignored when USE_R2=1)
-# ---------------------------------------------------------------------------
-ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data" / "input_data"
-OUTPUT = ROOT / "output" / f"step2_{OUTPUT_LABEL}"
-OUTPUT.mkdir(parents=True, exist_ok=True)
-
-# No built-in default DNA file — the modern file is supplied via MODERN_DNA.
-YDNA_MARKERS  = ROOT / "scripts" / "data" / "ydna_markers.json"
-MTDNA_MARKERS = ROOT / "scripts" / "data" / "mtdna_markers.json"
-# Local AADR resolved lazily in main() — works for any version (v62, v66, ...).
-GENO_FILE: Path | None = None
-IND_FILE:  Path | None = None
-ANNO_FILE: Path | None = None
-OVERLAP_TSV   = ROOT / "output" / f"step1_{OUTPUT_LABEL}" / "snp_overlap.tsv"
+OUTPUT, log = pipeline.setup_step("step2")
+MARKER_DIR    = pipeline.ROOT / "scripts" / "data"
+YDNA_MARKERS  = MARKER_DIR / "ydna_markers.json"
+MTDNA_MARKERS = MARKER_DIR / "mtdna_markers.json"
 
 # Min SNPs required for a Y or MT distance to be reported
 MIN_Y_SNPS  = 10
@@ -81,31 +63,6 @@ UNRESOLVED_HAPLOGROUPS = {
     "unknown", "l3 or pre-l3", "", "n/a",
     "n/a (female)", "n/a (sex unknown)",
 }
-
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-7s  %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(OUTPUT / "step2.log", mode="w"),
-    ],
-)
-log = logging.getLogger(__name__)
-
-sys.path.insert(0, str(ROOT / "scripts"))
-# Defence-in-depth: scrub raw genotype patterns from log records (Step 5.1.1).
-from utils.log_redact import RedactGenotypesFilter  # noqa: E402
-for _h in logging.getLogger().handlers:
-    _h.addFilter(RedactGenotypesFilter())
-from utils.parsers import parse_modern_dna, parse_anno_file, parse_ind_file, complement, GenoFile
-if USE_R2:
-    from utils import r2_client
-    from utils.r2_geno import R2GenoFile
-
 
 # ---------------------------------------------------------------------------
 # Utility: haplogroup prefix matching
@@ -297,7 +254,6 @@ class YDNACaller:
         scored.sort(reverse=True)
 
         best_hap = scored[0][1]
-        best_evidence = scored[0][2]
 
         # Confidence based on marker coverage
         n_derived = sum(len(v) for v in derived_haplogroups.values())
@@ -411,7 +367,6 @@ class MtDNACaller:
             required = rule["required"]
             n_required = len(required)
             n_found = sum(1 for pos in required if pos in derived_positions)
-            n_ancestral = sum(1 for pos in required if pos in ancestral_positions)
             score = n_found / n_required if n_required > 0 else 0
 
             haplogroup_scores.append((
@@ -510,7 +465,7 @@ def match_ancient_haplogroups(
     # Only match on assignments we actually trust.
     y_usable  = usable_for_matching(y_haplogroup, y_confidence)
     mt_usable = usable_for_matching(mt_haplogroup, mt_confidence)
-    y_query_isogg = strip_haplogroup_prefix(y_haplogroup) if y_usable else ""
+    y_query_isogg = strip_haplogroup_prefix(y_haplogroup).rstrip("~") if y_usable else ""
     mt_query = mt_haplogroup.strip() if mt_usable else ""
 
     if not y_query_isogg and not mt_query:
@@ -527,9 +482,9 @@ def match_ancient_haplogroups(
         if rec.assessment == "IGNORE":
             continue
 
-        # Get the best Y haplogroup for this ancient individual
+        # Match in ISOGG tree notation; keep the original call for display.
         ancient_y_raw = rec.best_y_haplogroup
-        ancient_y = strip_haplogroup_prefix(ancient_y_raw)
+        ancient_y = rec.y_haplogroup_isogg
         ancient_mt = rec.valid_mtdna
 
         y_score = 0
@@ -624,7 +579,7 @@ def generate_report(
     both_matches = [m for m in matches if m["match_type"] == "Y+MT"]
 
     lines = [
-        "# Haplogroup Assignment Report — Individual 1",
+        "# Haplogroup Assignment Report",
         "",
         f"*Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}*",
         "",
@@ -632,8 +587,8 @@ def generate_report(
         "",
         "## Summary",
         "",
-        f"| | Haplogroup | Confidence | Markers Found |",
-        f"|---|---|---|---|",
+        "| | Haplogroup | Confidence | Markers Found |",
+        "|---|---|---|---|",
         f"| **Paternal (Y-DNA)** | {y_hap} | {y_conf} | {len(y_result.get('derived_markers', []))} derived |",
         f"| **Maternal (mtDNA)** | {mt_hap} | {mt_conf} | score={mt_result.get('score', 0):.2f} |",
         "",
@@ -729,7 +684,7 @@ def generate_report(
             "## Individuals Matching Both Y-DNA and mtDNA",
             "",
             "These ancient individuals share both the paternal and maternal "
-            "haplogroup lineage with Individual 1 — the strongest possible match.",
+            "haplogroup lineage with the modern individual — the strongest possible match.",
             "",
             "| Ancient ID | Group | Date | Location | Y-hap | MT-hap |",
             "|-----------|-------|------|---------|-------|--------|",
@@ -772,40 +727,8 @@ def generate_report(
 # Chromosome-specific allele-sharing distance (Y and MT)
 # ---------------------------------------------------------------------------
 
-def load_chrom_snps(overlap_tsv: Path, chrom: str) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Read the step1 SNP overlap table and return GENO indices + modern dosages
-    for a single chromosome (e.g. "Y" or "MT").
-
-    Y and MT are haploid in the modern individual — dosage should be 0 or 2
-    (hom_ref or hom_alt). Heterozygous calls are retained but treated as 0.5,
-    which is unusual for haploid sites and may reflect array noise.
-
-    Returns:
-        geno_indices:   int32 array of GENO row indices
-        modern_dosages: int8 array (0/1/2, -1=missing)
-    """
-    geno_indices = []
-    modern_dosages = []
-
-    with open(overlap_tsv) as fh:
-        fh.readline()  # skip header
-        for line in fh:
-            parts = line.rstrip("\n").split("\t")
-            if parts[2] != chrom:
-                continue
-            geno_indices.append(int(parts[0]))
-            d = parts[8]
-            modern_dosages.append(int(d) if d not in ("NA", "") else -1)
-
-    return (
-        np.array(geno_indices,   dtype=np.int32),
-        np.array(modern_dosages, dtype=np.int8),
-    )
-
-
 def compute_chrom_asd(
-    geno: GenoFile,
+    geno,
     geno_indices: np.ndarray,
     modern_dosages: np.ndarray,
     indiv_mask: np.ndarray | None = None,
@@ -814,13 +737,14 @@ def compute_chrom_asd(
     Compute allele-sharing distance at a set of SNPs (Y or MT) between the
     modern individual and every ancient individual.
 
-    Both sides are treated as pseudo-haploid:
-      modern dosage 0  → allele 0.0 (hom ref)
-      modern dosage 2  → allele 1.0 (hom alt)
-      modern dosage 1  → allele 0.5 (het — rare on haploid chr, treated as 0.5)
-      modern dosage -1 → missing (nan)
+    Both sides are expressed as allele2 frequencies (ADR 0014):
+      modern dosage 0/1/2 → 0.0 / 0.5 / 1.0, -1 → missing
+        (step 1's dosage counts allele2)
+      ancient GENO 0/1/2  → 1.0 / 0.5 / 0.0,  3 → missing
+        (PACKGENO 0 = homozygous allele2, 2 = homozygous allele1)
 
-    Ancient GENO values: 0→0.0, 1→0.5, 2→1.0, 3→nan
+    Before this was inverted (ancient GENO 0 → 0.0), so identical lineages
+    scored as maximally distant and the Y ranking was upside-down.
 
     indiv_mask: optional boolean array (n_indiv,) — if given, only those
     individuals are included; others get count_valid=0.
@@ -830,37 +754,21 @@ def compute_chrom_asd(
         count_valid: int64   (n_indiv,) — non-missing comparisons
     """
     n_indiv = geno.n_indiv
-    n_snps  = len(geno_indices)
+    called = modern_dosages >= 0
+    if not called.any():
+        return np.zeros(n_indiv), np.zeros(n_indiv, dtype=np.int64)
 
-    sum_diff    = np.zeros(n_indiv, dtype=np.float64)
-    count_valid = np.zeros(n_indiv, dtype=np.int64)
+    # Y/MT counts are small (a few hundred SNPs) — one read, one vectorised pass.
+    rows = geno.read_chunk(geno_indices[called]).view(np.uint8)   # (n, n_indiv)
+    geno_to_freq = np.array([1.0, 0.5, 0.0, np.nan], dtype=np.float32)
+    ancient = geno_to_freq[rows]
+    modern = (modern_dosages[called] / 2.0).astype(np.float32)[:, np.newaxis]
 
-    geno_to_freq = np.array([0.0, 0.5, 1.0, np.nan], dtype=np.float32)
-    modern_freq  = np.where(
-        modern_dosages >= 0, modern_dosages / 2.0, np.nan
-    ).astype(np.float32)
-
-    # Read all SNP rows in one chunk (Y/MT counts are small — a few hundred SNPs)
-    all_rows = geno.read_chunk(geno_indices)           # (n_snps, n_indiv) int8
-
-    for i, row in enumerate(all_rows):
-        ancient_freq = geno_to_freq[row.view(np.uint8) if row.dtype == np.int8 else row]
-
-        mf = modern_freq[i]
-        if np.isnan(mf):
-            continue
-
-        valid = ~np.isnan(ancient_freq)
-        if indiv_mask is not None:
-            valid &= indiv_mask
-
-        diff = np.abs(mf - ancient_freq)
-        diff[~valid] = 0.0
-
-        sum_diff    += diff
-        count_valid += valid.astype(np.int64)
-
-    return sum_diff, count_valid
+    valid = ~np.isnan(ancient)
+    if indiv_mask is not None:
+        valid &= indiv_mask[np.newaxis, :]
+    diff = np.where(valid, np.abs(modern - ancient), 0.0)
+    return diff.sum(axis=0, dtype=np.float64), valid.sum(axis=0, dtype=np.int64)
 
 
 def rank_chrom_distances(
@@ -906,8 +814,22 @@ def rank_chrom_distances(
             "asd_distance":    dist,
         })
 
-    rows.sort(key=lambda r: r["asd_distance"])
+    # Rank by the 95% upper bound, not the raw distance: 0 mismatches over 10
+    # Y SNPs is weak evidence next to 0 over 500, and a raw sort ties them
+    # (then falls back to arbitrary order).
+    rows.sort(key=lambda r: (wilson_upper(r["asd_distance"], r["snps_compared"]),
+                             r["asd_distance"]))
     return rows
+
+
+def wilson_upper(p: float, n: int, z: float = 1.96) -> float:
+    """Upper end of the Wilson score interval for a mismatch rate p over n sites."""
+    if n <= 0:
+        return 1.0
+    z2 = z * z
+    centre = p + z2 / (2 * n)
+    margin = z * ((p * (1 - p) + z2 / (4 * n)) / n) ** 0.5
+    return min(1.0, (centre + margin) / (1 + z2 / n))
 
 
 # ---------------------------------------------------------------------------
@@ -918,46 +840,10 @@ def main() -> None:
     t0 = time.time()
     log.info("=== Step 1.2 — Haplogroup Assignment ===")
 
-    # ------------------------------------------------------------------
-    # Resolve input paths (download from R2 to temp files if USE_R2)
-    # ------------------------------------------------------------------
-    _tmp_files: list[Path] = []
-    # The modern DNA file must be supplied explicitly via MODERN_DNA. No
-    # fallback default — we never silently analyse a bundled/other individual.
-    _modern_env = os.environ.get('MODERN_DNA')
-    if not _modern_env:
-        log.error("No modern DNA file provided. Set the MODERN_DNA env var "
-                  "(e.g. `run_local.py --dna <file>`); there is no default file.")
-        sys.exit(1)
-    _modern_path = Path(_modern_env)
-    if not _modern_path.exists():
-        log.error("Modern DNA file not found: %s", _modern_path)
-        sys.exit(1)
-
-    if USE_R2:
-        log.info("R2 mode: downloading AADR reference files for job %s", JOB_ID)
-        _anno_path = r2_client.download_to_temp(r2_client.ANNO_KEY, '.anno')
-        _ind_path  = r2_client.download_to_temp(r2_client.IND_KEY,  '.ind')
-        _tmp_files = [_anno_path, _ind_path]
-        # Handoff file: read locally if outputs are kept local; otherwise fetch from R2.
-        if LOCAL_OUTPUTS:
-            _overlap_path = OVERLAP_TSV
-        else:
-            _overlap_path = r2_client.download_to_temp(
-                r2_client.output_key(JOB_ID, 'snp_overlap.tsv'), '.tsv'
-            )
-            _tmp_files.append(_overlap_path)
-        geno_backend = R2GenoFile.open(r2_client.GENO_KEY)
-    else:
-        from utils.parsers import resolve_local_aadr
-        _aadr = resolve_local_aadr(DATA)
-        global GENO_FILE, IND_FILE, ANNO_FILE
-        GENO_FILE, IND_FILE, ANNO_FILE = _aadr["geno"], _aadr["ind"], _aadr["anno"]
-        log.info("Local AADR resolved: %s", GENO_FILE.name)
-        _anno_path    = ANNO_FILE
-        _ind_path     = IND_FILE
-        _overlap_path = OVERLAP_TSV
-        geno_backend  = None  # opened later below
+    _modern_path = pipeline.require_modern_dna(log)
+    log.info("AADR reference: %s", pipeline.describe_reference())
+    ref = pipeline.reference_paths("ind", "anno")
+    _ind_path, _anno_path = ref["ind"], ref["anno"]
 
     # ------------------------------------------------------------------
     # 1. Load marker databases
@@ -974,8 +860,8 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 2. Parse modern individual
     # ------------------------------------------------------------------
-    _modern_format = os.environ.get("MODERN_DNA_FORMAT", "auto")
-    log.info("Parsing Individual 1 DNA file (format=%s)...", _modern_format)
+    _modern_format = pipeline.modern_dna_format()
+    log.info("Parsing modern DNA file (format=%s)...", _modern_format)
     modern_snps = parse_modern_dna(_modern_path, fmt=_modern_format)
 
     # Separate Y and MT SNPs
@@ -988,17 +874,7 @@ def main() -> None:
         elif snp.chrom == "MT":
             mt_snps[rsid] = (snp.position, snp.allele1, snp.allele2)
 
-    log.info("Individual 1: %d Y SNPs, %d MT SNPs", len(y_snps), len(mt_snps))
-
-    # Also build position-keyed MT lookup (markers are position-based)
-    mt_by_pos: dict[int, tuple] = {}
-    for rsid, (pos, a1, a2) in mt_snps.items():
-        mt_by_pos[pos] = (rsid, a1, a2)
-
-    mt_snps_by_pos: dict[str, tuple] = {
-        rsid: (pos, a1, a2)
-        for rsid, (pos, a1, a2) in mt_snps.items()
-    }
+    log.info("Modern individual: %d Y SNPs, %d MT SNPs", len(y_snps), len(mt_snps))
 
     # ------------------------------------------------------------------
     # 3. Call Y-DNA haplogroup
@@ -1019,7 +895,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     log.info("Calling mtDNA haplogroup...")
     mt_caller = MtDNACaller(mtdna_db)
-    mt_result = mt_caller.call(mt_snps_by_pos)
+    mt_result = mt_caller.call(mt_snps)
     log.info("mtDNA result: %s  (confidence=%s)",
              mt_result["haplogroup"], mt_result["confidence"])
 
@@ -1088,11 +964,13 @@ def main() -> None:
     # 8. Y-chromosome allele-sharing distance (paternal lineage)
     # ------------------------------------------------------------------
     log.info("Computing Y-chromosome ASD (paternal lineage)...")
-    y_geno_idx, y_modern_dos = load_chrom_snps(_overlap_path, "Y")
+    ov_idx, ov_dos, ov_chrom = pipeline.load_overlap()
+    y_sel = ov_chrom == "Y"
+    y_geno_idx, y_modern_dos = ov_idx[y_sel], ov_dos[y_sel]
     log.info("Y chromosome: %d SNPs in overlap", len(y_geno_idx))
 
     individuals = parse_ind_file(_ind_path)
-    geno = geno_backend if USE_R2 else GenoFile.open(GENO_FILE)
+    geno = pipeline.open_geno()
 
     # Only compare to ancient males for Y
     male_mask = np.array(
@@ -1126,7 +1004,8 @@ def main() -> None:
     # 9. Mitochondrial allele-sharing distance (maternal lineage)
     # ------------------------------------------------------------------
     log.info("Computing mtDNA ASD (maternal lineage)...")
-    mt_geno_idx, mt_modern_dos = load_chrom_snps(_overlap_path, "MT")
+    mt_sel = ov_chrom == "MT"
+    mt_geno_idx, mt_modern_dos = ov_idx[mt_sel], ov_dos[mt_sel]
     log.info("MT chromosome: %d SNPs in overlap", len(mt_geno_idx))
 
     mt_sum, mt_count = compute_chrom_asd(geno, mt_geno_idx, mt_modern_dos)
@@ -1150,31 +1029,13 @@ def main() -> None:
 
     geno.close()
 
-    # ------------------------------------------------------------------
-    # Upload outputs to R2 (R2 mode only, unless LOCAL_OUTPUTS=1)
-    # ------------------------------------------------------------------
-    if USE_R2 and not LOCAL_OUTPUTS:
-        for local_file in [y_path, mt_path, tsv_path, report_path, y_dist_path, mt_dist_path]:
-            if Path(local_file).exists():
-                key = r2_client.output_key(JOB_ID, Path(local_file).name)
-                r2_client.upload_file(local_file, key)
-                log.info("Uploaded %s → R2:%s", Path(local_file).name, key)
-    elif LOCAL_OUTPUTS:
-        log.info("LOCAL_OUTPUTS=1 — skipping R2 upload, outputs remain in %s", OUTPUT)
-
-    # Always clean up the temp AADR downloads when in R2 mode
-    if USE_R2:
-        for tmp in _tmp_files:
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
+    pipeline.publish([y_path, mt_path, tsv_path, report_path, y_dist_path, mt_dist_path], log)
 
     # ------------------------------------------------------------------
     # 10. Print top results to console
     # ------------------------------------------------------------------
     print("\n" + "=" * 70)
-    print(f"  INDIVIDUAL 1 — HAPLOGROUP RESULTS")
+    print("  HAPLOGROUP RESULTS")
     print("=" * 70)
     print(f"  Paternal (Y-DNA):  {y_result['haplogroup']}  [{y_result['confidence']} confidence]")
     print(f"  Maternal (mtDNA):  {mt_result['haplogroup']}  [{mt_result['confidence']} confidence]")

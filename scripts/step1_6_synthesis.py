@@ -35,59 +35,29 @@ Usage:
 from __future__ import annotations
 
 import json
-import logging
-import os
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-OUTPUT_LABEL = os.environ.get("OUTPUT_LABEL", "rn")
-JOB_ID        = os.environ.get("JOB_ID", "")
-USE_R2        = os.environ.get("USE_R2", "").lower() in ("1", "true", "yes")
-LOCAL_OUTPUTS = os.environ.get("LOCAL_OUTPUTS", "").lower() in ("1", "true", "yes")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from utils import pipeline  # noqa: E402
+
+OUTPUT_LABEL = pipeline.OUTPUT_LABEL
+JOB_ID       = pipeline.JOB_ID
+OUTPUT, log  = pipeline.setup_step("step1_6")
+
 N_TOP_INDIVIDUAL_MATCHES = 30
 N_TOP_POPULATION_MATCHES = 20
 N_TOP_HAPLOGROUP_MATCHES = 20
+N_PCA_CONTEXT_POINTS     = 2_000   # ancient samples shipped for the PCA scatter
 MIN_INDIV_SNPS_FOR_MAP   = 50_000  # exclude low-coverage individuals from map
 
-# ---------------------------------------------------------------------------
-# Paths
-# ---------------------------------------------------------------------------
-ROOT = Path(__file__).resolve().parent.parent
-OUT1   = ROOT / "output" / f"step1_{OUTPUT_LABEL}"
-OUT2   = ROOT / "output" / f"step2_{OUTPUT_LABEL}"
-OUT3   = ROOT / "output" / f"step3_{OUTPUT_LABEL}"
-OUT1_4 = ROOT / "output" / f"step1_4_{OUTPUT_LABEL}"
-OUT1_5 = ROOT / "output" / f"step1_5_{OUTPUT_LABEL}"
-OUTPUT = ROOT / "output" / f"step1_6_{OUTPUT_LABEL}"
-OUTPUT.mkdir(parents=True, exist_ok=True)
-
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-7s  %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(OUTPUT / "step1_6.log", mode="w"),
-    ],
-)
-log = logging.getLogger(__name__)
-
-# Defence-in-depth: scrub raw genotype patterns from log records (Step 5.1.1).
-sys.path.insert(0, str(ROOT / "scripts"))
-from utils.log_redact import RedactGenotypesFilter  # noqa: E402
-for _h in logging.getLogger().handlers:
-    _h.addFilter(RedactGenotypesFilter())
-
-if USE_R2:
-    from utils import r2_client  # noqa: E402
+OUT1   = pipeline.step_dir("step1")
+OUT2   = pipeline.step_dir("step2")
+OUT3   = pipeline.step_dir("step3")
+OUT1_4 = pipeline.step_dir("step1_4")
+OUT1_5 = pipeline.step_dir("step1_5")
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +100,58 @@ def to_float(s: str) -> float | None:
 def to_int(s: str) -> int | None:
     f = to_float(s)
     return int(f) if f is not None else None
+
+
+# ---------------------------------------------------------------------------
+# PCA section
+# ---------------------------------------------------------------------------
+
+def build_pca_section(rows: list[dict], variance: dict, top_populations: set[str]) -> dict:
+    """
+    PCA payload for report.json:
+      modern_coords       [PC1, PC2, ...] of the modern individual (or None)
+      variance_explained  [fraction per PC] (step 3 writes {"PC1": f, ...})
+      ancient_points      deterministic sample of ancient samples for context:
+                          every sample from a top-matching population, plus an
+                          even stride through the rest, capped at
+                          N_PCA_CONTEXT_POINTS. Each: {id, population, date_bp,
+                          pc1, pc2, top_population}.
+    """
+    pcs = sorted((k for k in variance if k.startswith("PC")), key=lambda k: int(k[2:]))
+    var_list = [float(variance[k]) for k in pcs] or None
+
+    modern = None
+    ancient: list[dict] = []
+    for r in rows:
+        kind = r.get("type", "")
+        if kind == "modern" or kind.startswith("modern_indv_"):   # legacy label
+            modern = [to_float(r.get(k, "")) for k in pcs] if pcs else None
+        elif kind == "ancient":
+            pc1, pc2 = to_float(r.get("PC1", "")), to_float(r.get("PC2", ""))
+            if pc1 is None or pc2 is None:
+                continue
+            ancient.append({
+                "id": r.get("genetic_id", ""),
+                "population": r.get("group_id", ""),
+                "date_bp": to_float(r.get("date_bp", "")),
+                "pc1": round(pc1, 4),
+                "pc2": round(pc2, 4),
+                "top_population": r.get("group_id", "") in top_populations,
+            })
+
+    top = [a for a in ancient if a["top_population"]][:N_PCA_CONTEXT_POINTS]
+    rest = [a for a in ancient if not a["top_population"]]
+    room = max(0, N_PCA_CONTEXT_POINTS - len(top))
+    stride = max(1, -(-len(rest) // room)) if room else len(rest) + 1
+    sample = top + rest[::stride][:room]
+
+    return {
+        "modern_coords": modern,
+        "variance_explained": var_list,
+        "n_components": len(pcs),
+        "ancient_points": sample,
+        "n_ancient_total": len(ancient),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -213,15 +235,11 @@ def build_report() -> dict[str, Any]:
             "assessment":            r["assessment"],
         })
 
-    # PCA — modern coords + a sample of ancients (for plotting context)
-    pca_rows = read_tsv_rows(OUT3 / "pca_coordinates.tsv")
-    modern_pca = None
-    for r in pca_rows:
-        if r.get("type") == "modern":
-            modern_pca = {
-                f"PC{i}": to_float(r.get(f"PC{i}", "")) for i in range(1, 11)
-            }
-            break
+    pca = build_pca_section(
+        read_tsv_rows(OUT3 / "pca_coordinates.tsv"),
+        pca_var,
+        top_populations={p["population"] for p in pop_top},
+    )
 
     # Anomalies / quality flags
     anomalies: list[str] = []
@@ -272,9 +290,7 @@ def build_report() -> dict[str, Any]:
         "top_population_matches": pop_top,
         "top_individual_matches": indiv_top,
         "pca": {
-            "modern_coords":       modern_pca,
-            "variance_explained":  pca_var.get("eigenvalues"),
-            "n_components":        len(pca_var.get("eigenvalues") or []),
+            **pca,
         },
         "anomalies": anomalies,
     }
@@ -411,13 +427,10 @@ def main() -> None:
              len(report["haplogroup_matches"]))
     log.info("Wrote %s  (%d features)", geojson_path, len(geojson["features"]))
 
-    # Upload the canonical report artefacts to R2 (outputs/<job_id>/…) so the
-    # Worker/frontend can serve them. Only in daemon/R2 mode.
-    if USE_R2 and not LOCAL_OUTPUTS:
-        for local_file in (report_path, geojson_path):
-            key = r2_client.output_key(JOB_ID, local_file.name)
-            r2_client.upload_file(local_file, key)
-            log.info("Uploaded %s → R2:%s", local_file.name, key)
+    # Publish the canonical report artefacts to R2 (outputs/<job_id>/…) so the
+    # Worker/frontend can serve them. The daemon sets PUBLISH_REPORT=1 while
+    # keeping every intermediate local (LOCAL_OUTPUTS=1).
+    pipeline.publish((report_path, geojson_path), log, force=pipeline.PUBLISH_REPORT)
 
     if report["anomalies"]:
         log.warning("Anomalies flagged:")

@@ -7,7 +7,9 @@ REAPER_MAX_AGE_HOURS that's still in R2 means the inline deletion failed
 (crashed job, network blip, code bug). The reaper deletes it and emits a
 receipt with reason='reaper'.
 
-Run on a schedule (cron / Cloudflare Cron Trigger):
+The scheduled reaper now runs inside the Worker (Cron Trigger in
+workers/api/wrangler.toml → runReaper in src/index.ts), so nothing has to
+stay running locally. This script is the manual/offline equivalent:
 
     python scripts/reaper.py
 

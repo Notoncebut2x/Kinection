@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, ApiError } from '@/api/client'
+import { rememberJobToken } from '@/lib/jobToken'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -35,19 +36,21 @@ export function UploadPage() {
       const sha256 = await sha256Hex(file)
       const created = await api.createUpload({
         label: label.trim() || undefined,
-        format: 'txt',
+        format: 'auto',
         sha256,
         size_bytes: file.size,
       })
 
+      rememberJobToken(created.job_id, created.access_token)
+
       // PUT the raw bytes straight to the presigned R2 URL (not via Worker).
       await api.putFileToUploadUrl(created.upload_url, file)
 
-      // Ask the backend to flip 'uploading' -> 'queued'. This route does not
-      // exist yet; markUploadComplete swallows a 404 as a known gap.
+      // Flip the job 'uploading' -> 'queued' so the compute daemon picks it up.
       await api.markUploadComplete(created.job_id)
 
-      navigate(`/jobs/${created.job_id}`)
+      // Token in the fragment keeps the status/report link bookmarkable.
+      navigate(`/jobs/${created.job_id}#t=${encodeURIComponent(created.access_token)}`)
     } catch (err) {
       const msg =
         err instanceof ApiError

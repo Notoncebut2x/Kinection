@@ -28,19 +28,19 @@ Method:
   - Archaeological-date floor: TMRCA cannot be more recent than the ancient
     sample's date; flagged when violated.
 
-mtDNA TMRCA is intentionally skipped: the 1240k panel contains zero mtDNA
-SNPs, so we have no overlap between the modern array and AADR mt data here.
-Future work: ingest AADR's separate mt-capture dataset.
+mtDNA TMRCA (ADR 0016) compares the modern mt calls against AADR's mt
+consensus FASTA (v66.MT.repo.fa.gz) for the top mt-haplogroup matches; it is
+skipped with a stub if that FASTA is not available.
 
 Inputs (per OUTPUT_LABEL):
   output/step1_<label>/snp_overlap.tsv               (Y geno_indices, modern Y dosages)
   output/step2_<label>/ydna_haplogroup.json          (confidence gate)
   output/step2_<label>/ancient_haplogroup_matches.tsv (top Y matches)
-  v62 .geno + .ind (local file or R2 via R2GenoFile)
+  AADR .geno + .ind (local disk or R2)
 
 Outputs (output/step1_4_<label>/):
   ydna_tmrca.tsv          — per-match TMRCA point estimate + 95% CI
-  mtdna_tmrca.tsv         — stub (mt not available from 1240k)
+  mtdna_tmrca.tsv         — per-match mt TMRCA (or a stub, see above)
   tmrca_timeline.json     — structured data for timeline visualisation
   tmrca_report.md         — human-readable narrative
 
@@ -51,8 +51,6 @@ Usage:
 from __future__ import annotations
 
 import json
-import logging
-import os
 import sys
 import time
 from pathlib import Path
@@ -60,13 +58,12 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import chi2
 
-# ---------------------------------------------------------------------------
-# Env config (matches step3 conventions)
-# ---------------------------------------------------------------------------
-USE_R2        = os.environ.get('USE_R2', '').lower() in ('1', 'true', 'yes')
-JOB_ID        = os.environ.get('JOB_ID', 'dev')
-LOCAL_OUTPUTS = os.environ.get('LOCAL_OUTPUTS', '').lower() in ('1', 'true', 'yes')
-OUTPUT_LABEL  = os.environ.get('OUTPUT_LABEL', 'rn')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from utils import pipeline  # noqa: E402
+from utils.parsers import parse_ind_file  # noqa: E402
+
+OUTPUT_LABEL = pipeline.OUTPUT_LABEL
+OUTPUT, log = pipeline.setup_step("step1_4")
 
 # ---------------------------------------------------------------------------
 # Config
@@ -89,59 +86,24 @@ CURRENT_YEAR    = 2026        # for converting BP -> calendar
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
-ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data" / "input_data"
-OUT1 = ROOT / "output" / f"step1_{OUTPUT_LABEL}"
-OUT2 = ROOT / "output" / f"step2_{OUTPUT_LABEL}"
-OUTPUT = ROOT / "output" / f"step1_4_{OUTPUT_LABEL}"
-OUTPUT.mkdir(parents=True, exist_ok=True)
-
-# Local AADR resolved lazily in main() — works for any version (v62, v66, ...).
-GENO_FILE: Path | None = None
-IND_FILE:  Path | None = None
-ANNO_FILE: Path | None = None
-OVERLAP_TSV = OUT1 / "snp_overlap.tsv"
+OUT1 = pipeline.step_dir("step1")
+OUT2 = pipeline.step_dir("step2")
 MT_POS_TSV  = OUT1 / "modern_mt_positions.tsv"
 YDNA_JSON   = OUT2 / "ydna_haplogroup.json"
 MTDNA_JSON  = OUT2 / "mtdna_haplogroup.json"
 MATCHES_TSV = OUT2 / "ancient_haplogroup_matches.tsv"
-MT_REPO_GZ  = DATA / "v66.MT.repo.fa.gz"  # AADR mt consensus FASTA
-
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-7s  %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(OUTPUT / "step1_4.log", mode="w"),
-    ],
-)
-log = logging.getLogger(__name__)
-
-sys.path.insert(0, str(ROOT / "scripts"))
-# Defence-in-depth: scrub raw genotype patterns from log records (Step 5.1.1).
-from utils.log_redact import RedactGenotypesFilter  # noqa: E402
-for _h in logging.getLogger().handlers:
-    _h.addFilter(RedactGenotypesFilter())
-from utils.parsers import parse_ind_file, GenoFile
-if USE_R2:
-    from utils import r2_client
-    from utils.r2_geno import R2GenoFile
-
+MT_REPO_GZ  = pipeline.DATA_DIR / "v66.MT.repo.fa.gz"  # AADR mt consensus FASTA
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def load_modern_y(path: Path) -> tuple[np.ndarray, np.ndarray]:
+def load_modern_y() -> tuple[np.ndarray, np.ndarray]:
     """
-    Read Y-chromosome rows from snp_overlap.tsv.
+    Y-chromosome rows of step 1's snp_overlap.tsv.
 
     Returns:
-        y_geno_indices: int32 array, sorted, of .geno row indices for Y SNPs
+        y_geno_indices: int64 array, sorted, of .geno row indices for Y SNPs
         modern_y_norm: int8 array — normalised modern allele in AADR's
             allele1/allele2 space. 0 = allele1 (col 5), 1 = allele2 (col 6),
             -1 = missing/het.
@@ -152,27 +114,11 @@ def load_modern_y(path: Path) -> tuple[np.ndarray, np.ndarray]:
         geno 2 = hom allele1, geno 0 = hom allele2) we map both into a
         shared {0=allele1, 1=allele2} space.
     """
-    indices, alleles = [], []
-    with open(path) as fh:
-        fh.readline()  # header
-        for line in fh:
-            parts = line.rstrip("\n").split("\t")
-            if parts[2] != "Y":
-                continue
-            geno_idx = int(parts[0])
-            dosage_str = parts[8]
-            if dosage_str in ("NA", "", "1"):
-                allele = -1
-            else:
-                d = int(dosage_str)
-                # dosage 0 -> hom allele1 -> 0; dosage 2 -> hom allele2 -> 1
-                allele = 0 if d == 0 else 1 if d == 2 else -1
-            indices.append(geno_idx)
-            alleles.append(allele)
-    idx = np.array(indices, dtype=np.int32)
-    al  = np.array(alleles, dtype=np.int8)
-    assert np.all(np.diff(idx) >= 0), "Y geno_indices must be sorted"
-    return idx, al
+    idx, dos, chroms = pipeline.load_overlap()
+    y = chroms == "Y"
+    lut = np.array([0, -1, 1], dtype=np.int8)          # dosage 0/1/2 -> 0/-1/1
+    d = dos[y]
+    return idx[y], np.where(d >= 0, lut[np.clip(d, 0, 2)], -1).astype(np.int8)
 
 
 def poisson_ci(k: int, alpha: float = 0.05) -> tuple[float, float]:
@@ -406,23 +352,23 @@ def write_y_stub(reason: str, all_matches: list[dict] | None = None) -> None:
     md_lines = [
         f"# TMRCA Estimation — {OUTPUT_LABEL}",
         "",
-        f"## Y-DNA — skipped",
+        "## Y-DNA — skipped",
         "",
         f"_Reason: **{reason}**_",
         "",
-        f"Y-DNA TMRCA requires a confident haplogroup assignment from step 2 to "
-        f"identify meaningful ancient comparators.",
+        "Y-DNA TMRCA requires a confident haplogroup assignment from step 2 to "
+        "identify meaningful ancient comparators.",
         "",
     ]
     if mt_results.get("skipped"):
         md_lines += [
-            f"## mtDNA — skipped",
+            "## mtDNA — skipped",
             "",
             f"_Reason: {mt_results.get('reason', 'unknown')}_",
         ]
     else:
         md_lines += [
-            f"## Top mtDNA-haplogroup matches",
+            "## Top mtDNA-haplogroup matches",
             "",
             f"_Modern mtDNA sampled positions: {mt_results['n_modern_mt_positions']}._",
             f"_Mutation rate: μ_mt = {MT_MUT_RATE:.2e}/bp/year (Soares 2009)._",
@@ -509,7 +455,7 @@ def main() -> None:
         return
 
     # ── 3. Load modern Y SNPs ───────────────────────────────────────────
-    y_indices, modern_y = load_modern_y(OVERLAP_TSV)
+    y_indices, modern_y = load_modern_y()
     log.info("Modern Y SNPs in overlap: %d (called: %d)",
              len(y_indices), int((modern_y >= 0).sum()))
     if len(y_indices) < MIN_Y_OVERLAP:
@@ -518,20 +464,9 @@ def main() -> None:
         return
 
     # ── 4. Open .ind + .geno ────────────────────────────────────────────
-    _tmp_files: list[Path] = []
-    if USE_R2:
-        log.info("R2 mode: downloading AADR .ind ...")
-        _ind_path = r2_client.download_to_temp(r2_client.IND_KEY, '.ind')
-        _tmp_files.append(_ind_path)
-        geno = R2GenoFile.open(r2_client.GENO_KEY)
-    else:
-        from utils.parsers import resolve_local_aadr
-        _aadr = resolve_local_aadr(DATA)
-        global GENO_FILE, IND_FILE, ANNO_FILE
-        GENO_FILE, IND_FILE, ANNO_FILE = _aadr["geno"], _aadr["ind"], _aadr["anno"]
-        log.info("Local AADR resolved: %s", GENO_FILE.name)
-        _ind_path = IND_FILE
-        geno = GenoFile.open(GENO_FILE)
+    log.info("AADR reference: %s", pipeline.describe_reference())
+    _ind_path = pipeline.reference_paths("ind")["ind"]
+    geno = pipeline.open_geno()
     individuals = parse_ind_file(_ind_path)
     id_to_col = {ind.genetic_id: i for i, ind in enumerate(individuals)}
     log.info("Loaded %d ancient individuals from .ind", len(individuals))
@@ -543,11 +478,6 @@ def main() -> None:
     y_rows = geno.read_chunk(y_indices).view(np.uint8)  # (n_y, n_indiv)
     log.info("Read complete in %.1fs", time.time() - t0)
     geno.close()
-    for p in _tmp_files:
-        try:
-            p.unlink()
-        except OSError:
-            pass
 
     # ── 6. Compute TMRCA per match ──────────────────────────────────────
     # Both modern_y and ancient_norm are in {0, 1} = {allele1, allele2} space.
@@ -690,7 +620,7 @@ def main() -> None:
         ]
     else:
         mt_section_lines = [
-            f"## Top mtDNA-haplogroup matches",
+            "## Top mtDNA-haplogroup matches",
             "",
             f"_Modern mtDNA sampled positions: {mt_results['n_modern_mt_positions']} (rCRS-indexed)._  ",
             f"_Mutation rate: μ_mt = {MT_MUT_RATE:.2e}/bp/year (Soares 2009)._",

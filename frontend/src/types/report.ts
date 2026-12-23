@@ -113,10 +113,23 @@ export interface IndividualMatch {
   rank: number
 }
 
+export interface PcaPoint {
+  id: string
+  population: string
+  date_bp: number | null
+  pc1: number
+  pc2: number
+  top_population: boolean
+}
+
 export interface Pca {
-  modern_coords: number[] | null
+  /** Modern sample's coordinates on PC1..PCn (null if PCA was skipped). */
+  modern_coords: Array<number | null> | null
   variance_explained: number[] | null
   n_components: number
+  /** Deterministic sample of ancient samples for plotting context. */
+  ancient_points?: PcaPoint[]
+  n_ancient_total?: number
 }
 
 export interface Report {

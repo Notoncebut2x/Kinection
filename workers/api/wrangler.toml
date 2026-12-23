@@ -12,6 +12,8 @@ bucket_name = "kinection"
 binding = "DB"
 database_name = "kinection"
 database_id = "e163132e-cdce-4208-baba-8596331243dd"
+# Base schema: src/schema.sql. Later changes: migrations/ (wrangler d1 migrations apply).
+migrations_dir = "migrations"
 
 [[kv_namespaces]]
 binding = "MARKER_CACHE"
@@ -20,6 +22,12 @@ id = "ce7a59f47d0d48a189db114e518f9ce8"
 [vars]
 # Public, non-secret vars only.
 R2_BUCKET_NAME = "kinection"
+# Browser origins allowed by CORS (comma-separated).
+ALLOWED_ORIGINS = "https://kinection.pages.dev,http://localhost:5173"
+
+# Daily reaper: expired raw uploads, orphaned R2 objects, stuck jobs.
+[triggers]
+crons = ["17 3 * * *"]
 
 # Secrets — set each with `wrangler secret put <NAME>`:
 #   COMPUTE_API_KEY        shared with the local analysis daemon (Bearer auth)

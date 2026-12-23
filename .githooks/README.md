@@ -11,7 +11,7 @@ git config core.hooksPath .githooks
 
 Blocks commits that contain:
 
-- Files under `output/` or `data/input_data/` (personal genetic data)
+- Files under `output/` or `data/` (personal genetic data, AADR cache, personal reports)
 - `.env*` files other than `.env.example` (real credentials)
 - `.dev.vars` (Wrangler secrets)
 - Common credential patterns in staged content (`R2_SECRET_ACCESS_KEY=...`, `aws_secret_access_key=...`, `api_key=...`, etc.)

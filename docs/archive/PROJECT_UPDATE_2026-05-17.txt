@@ -1,3 +1,7 @@
+NOTE (archived 2026-12): point-in-time snapshot from May 2026, kept for history.
+It predates AADR v66, the web platform and the fixes in ADRs 0017-0018; see
+README.md and docs/WORKPLAN.md for the current state.
+
 DNA LINEAGE PLATFORM — PROJECT UPDATE
 Generated: 2026-05-17
 ================================================================================

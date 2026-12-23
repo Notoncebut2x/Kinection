@@ -29,7 +29,7 @@ The data being protected is **personal genetic data** — fundamentally non-rota
 - `r2_client.py` exposes no `upload_key()` helper for raw DNA. The only R2 keys defined are dataset paths and per-job *output* paths.
 - The Worker API has no route that *receives* raw file bytes. The browser uploads directly to per-job R2 storage via a short-lived presigned PUT URL (minted by `POST /uploads/url`), so the raw file never traverses the Worker; the daemon downloads it, analyses it, and deletes it with a verified receipt.
 - The pipeline scripts read the modern file only from the `MODERN_DNA` path (set by `run_local.py --dna` locally, or by the daemon after downloading the per-job upload to a generic `modern_individual.txt`). There is **no default/bundled DNA file** — the scripts error out if `MODERN_DNA` is unset, so they never silently analyse anyone else's DNA.
-- `.gitignore` covers `data/input_data/` (raw inputs) and `output/` (derived data).
+- `.gitignore` covers all of `data/` (raw inputs, AADR cache, personal exports) and `output/` (derived data).
 
 ### 2. Personal genetic data purged from git history
 
@@ -57,27 +57,25 @@ R2 access keys and `COMPUTE_API_KEY` were exposed in a shared chat session durin
 
 `.wrangler/` directories — which contain local D1 mirrors and could include test data — are gitignored.
 
+### 6. Per-SNP genotypes no longer published to R2 (2026-12, ADR-0018)
+
+**Status:** Fixed in code. **Needs** a Worker redeploy and a one-time R2 cleanup.
+
+Before this fix, daemon runs uploaded every step's intermediates to `outputs/<job>/`, including `snp_overlap.tsv` (the user's alleles at ~400k SNPs) and the encoded genotype array. They were never deleted, and `GET /jobs/:id/results/:filename` served any file under that prefix to anyone holding the job UUID. Now:
+
+- The daemon runs all steps with `LOCAL_OUTPUTS=1`. Only `report.json` and `map_data.geojson` are uploaded, and the local per-job output dirs are deleted afterwards.
+- The Worker serves only `report.json` and `map_data.geojson`; any other filename returns 404.
+- **To do once:** redeploy the Worker (`cd workers/api && npx wrangler deploy`), then delete every object under `outputs/*/` except `report.json` and `map_data.geojson` for jobs run before this change.
+
 ---
 
 ## Acceptable for current state — single-user, pre-public
 
 These are documented as conscious trade-offs:
 
-### CORS is permissive (`*`)
+### Jobs are anonymous
 
-`Access-Control-Allow-Origin: *` on the Worker is fine while there is no production frontend. Before public deployment, lock this to the deployed frontend origin.
-
-### Result fetch is unauthenticated
-
-`GET /jobs/:id/results/:filename` requires only the job UUID. Anyone with the UUID can fetch the results. For a single-user deployment where job IDs aren't shared this is acceptable; the UUID is unguessable (122 bits of entropy). For multi-user / public deployment, see "Open work" below.
-
-### `POST /jobs` is unauthenticated
-
-Anyone can create a job in D1 (which the daemon will then try to run). At single-user scale, with a daemon that only reads *your* DNA file, an attacker creating spurious jobs achieves nothing except making the daemon do empty work. At multi-user scale this becomes a DoS vector.
-
-### No retention policy
-
-Job rows in D1 and output files in R2 persist forever. Acceptable while you control all the data; not acceptable for users you don't know.
+There are no user accounts: whoever holds a job's access token can see and delete it. That is the intended model, since a link equals access. Accounts (the `users`/`auth_identities` tables in ADR 0015) would be needed for "my reports" across devices.
 
 ### Daemon stores credentials in `.env`
 
@@ -85,65 +83,28 @@ Standard practice. For a hosted deployment you'd want a secrets manager. For loc
 
 ---
 
-## Open work — required before public deployment
+## Closed in the 2026-12 hardening pass
 
-### O1. Authenticate result downloads
+| Item | What shipped |
+|---|---|
+| O1. Authenticate job access | `POST /uploads/url` returns a one-time **job access token** (256-bit random; only its SHA-256 is stored in D1). `GET /jobs/:id`, `GET /jobs/:id/results/*`, `POST /jobs/:id/upload-complete` and `DELETE /jobs/:id/upload` require it (`X-Job-Token`) or the daemon key; a wrong or missing token gets the same 404 as an unknown job. The frontend keeps it in the URL fragment (`#t=…`, never sent to servers) and in localStorage. Jobs created before the migration have no token and stay readable by UUID. |
+| O2. Rate limiting | `POST /uploads/url` is limited to 10 per client IP per hour (keyed hash of `CF-Connecting-IP`, stored in `audit_log`), returning 429. The unauthenticated legacy `POST /jobs` route was removed. |
+| O3. CORS | Allow-list from the `ALLOWED_ORIGINS` var (`kinection.pages.dev`, `localhost:5173`) instead of `*`. |
+| O4. Security headers | Worker: HSTS, `nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Cache-Control: no-store` on every response. Frontend: CSP and the same headers in a generated `_headers` (see `frontend/vite.config.ts`). |
+| O5. Input validation | `PATCH /jobs/:id/status` accepts only `processing/complete/failed`, and only as legal transitions (queued→processing, processing→complete/failed), so job claiming is atomic and user aborts are never overwritten. Upload requests validate size, format, label and sha256. Upload size is re-checked against the real R2 object on upload-complete, and oversize files are deleted. |
+| Reaper | Runs daily as a Worker Cron Trigger (`runReaper`): deletes raw uploads older than 24 h (with receipts), removes orphaned `uploads/` objects, and fails jobs stuck in `processing` for over 6 h. |
+| O8. Dependency hygiene | `requirements.txt`; CI runs `pip-audit` and `npm audit`; Dependabot covers pip, both npm packages and Actions. |
+| O9. Pre-commit hook | `.githooks/pre-commit`, plus a CI job that fails if anything under `data/` or `output/` is tracked. |
 
-`GET /jobs/:id/results/:filename` must be tied to the user who created the job. Options:
+## Open work — needs a policy decision before public launch
 
-- Issue a session token at job creation, require it for result fetch.
-- Use Cloudflare Access in front of the Worker.
-- Issue short-lived R2 signed URLs at fetch time, never streaming through the Worker.
+### O6. Retention policy
 
-### O2. Rate-limit `POST /jobs`
+Decide how long job rows (D1) and `report.json` / `map_data.geojson` (R2) are kept. The Worker reaper is the place to enforce it (one more sweep keyed on `jobs.completed_at`). This is a product and legal decision rather than an engineering one, so it is not implemented.
 
-Either a per-IP token bucket via the Worker's `caches` API, or front the endpoint with Cloudflare Turnstile / Rate Limiting Rules.
+### O7. User-facing privacy notice
 
-### O3. Tighten CORS
-
-Replace `Access-Control-Allow-Origin: *` with the production frontend origin. Restrict allowed methods to those actually used.
-
-### O4. Add security response headers
-
-The Worker currently sends no security headers. Add at least:
-- `Strict-Transport-Security: max-age=31536000`
-- `X-Content-Type-Options: nosniff`
-- `Referrer-Policy: no-referrer`
-- A reasonable `Content-Security-Policy` (when the frontend exists)
-
-### O5. Input validation on PATCH body
-
-`handleUpdateStatus` reads JSON without size limits or shape validation. Add a content-length cap and a Zod-style schema check on `{status, error}`.
-
-### O6. Retention and deletion ADR
-
-Document the policy: how long jobs stay in D1, how long outputs stay in R2, whether users can request deletion. Then implement it (a scheduled Worker cron job, or a TTL on R2 keys).
-
-### O7. PII handling documentation
-
-A user-facing privacy notice covering:
-- What data is collected (modern DNA stays local; derived analysis outputs only).
-- Where that data lives (R2, R2 region, encryption at rest).
-- How long it's retained.
-- How to delete it.
-
-This is GDPR-grade and is mentioned in [ADR-0009](decisions/0009-database-postgresql.md) as Phase 5 work.
-
-### O8. Dependency hygiene
-
-There is no automated dependency scanning. Add at minimum:
-- `pip-audit` in CI for Python deps
-- `npm audit` (or Dependabot) for the Worker
-- Pin versions in `requirements.txt` (currently dependencies are installed ad-hoc)
-
-### O9. Pre-commit hook
-
-A versioned hook at `.githooks/pre-commit` that blocks commits containing:
-- Files under `output/`, `data/input_data/`, or matching `.env*` (except `.env.example`)
-- Plain-text patterns resembling API keys (`R2_SECRET_ACCESS_KEY=`, `aws_secret_access_key=`, hex strings ≥32 chars in known credential contexts)
-- Files larger than 10 MB
-
-Enable per-clone with `git config core.hooksPath .githooks`.
+A notice covering what is collected (the raw file, held transiently; derived reports), where it lives (Cloudflare R2/D1), how long it is kept (O6), and how to delete it (the "Delete my upload" button deletes the raw file now; report deletion would follow from O6). GDPR-grade wording should be reviewed by someone qualified.
 
 ---
 

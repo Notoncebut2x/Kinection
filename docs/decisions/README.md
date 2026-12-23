@@ -24,7 +24,7 @@ For the security posture, see [`../SECURITY.md`](../SECURITY.md).
 |---|-------|--------|-------|
 | [0001](0001-reference-dataset-aadr-v62.md) | Use AADR v62.0 as reference dataset | Accepted | Phase 1 |
 | [0002](0002-similarity-metric-allele-sharing-distance.md) | Use allele-sharing distance (ASD) as similarity metric | Accepted | Phase 1 |
-| [0003](0003-pseudo-haploidisation-strategy.md) | Pseudo-haploidise modern individual for ASD computation | Accepted | Phase 1 |
+| [0003](0003-pseudo-haploidisation-strategy.md) | Pseudo-haploidise modern individual for ASD computation | Accepted (computation amended by 0018) | Phase 1 |
 | [0004](0004-analysis-language-python.md) | Use Python for the analysis engine | Accepted | Phase 1 |
 | [0005](0005-palindromic-snp-exclusion.md) | Exclude palindromic SNPs during strand alignment | Accepted | Phase 1 |
 | [0006](0006-haplogroup-reference-databases.md) | Use ISOGG Y-DNA tree and PhyloTree B17 for haplogroup assignment | Accepted | Phase 1 |
@@ -39,3 +39,5 @@ For the security posture, see [`../SECURITY.md`](../SECURITY.md).
 | [0015](0015-d1-schema-v1.md) | D1 schema v1 (jobs, uploads, deletion_receipts, results, audit_log, users, auth_identities) | Accepted | Phase 2 |
 | [0016](0016-mtdna-ingest-plan.md) | mtDNA capture-data ingest (AADR mt repo → mt TMRCA in step 1.4) | Accepted | Phase 1 |
 | [0017](0017-aadr-v66-tgeno-and-geno-reader-correction.md) | AADR v66 `tgeno` format + geno reader byte-level correction (MSB packing, header size); `.anno` header-drift robustness | Accepted | Phase 1/2 |
+| [0018](0018-pipeline-efficiency-and-intermediate-privacy.md) | Exact ASD, Gram-matrix bootstrap, cached reference metadata, local-only intermediates (+ step 1.2 encoding fix) | Accepted | Phase 1/2 |
+| [0019](0019-job-access-tokens.md) | Per-job access tokens (URL fragment) instead of UUID-as-capability | Accepted | Phase 5 |

@@ -22,19 +22,17 @@ sources as if they were homogeneous and ignores LD between SNPs.
 Useful as a headline estimate; cite qpAdm if publishing.
 
 Inputs:
-  output/step1_rn/modern_indv_rn_encoded.npy   (modern dosages)
-  output/step1_rn/snp_overlap.tsv              (SNP positions + geno_index)
+  output/step1_<label>/snp_overlap.tsv    (geno_index + modern dosages)
   AADR reference data (local or R2)
 
-Outputs:
-  output/step1_5_rn/admixture_decomposition.json
-  output/step1_5_rn/admixture_report.md
-  output/step1_5_rn/source_coverage.tsv        (per-source diagnostics)
+Outputs (output/step1_5_<label>/):
+  admixture_decomposition.json
+  admixture_report.md
+  source_coverage.tsv        (per-source diagnostics)
 """
 from __future__ import annotations
 
 import json
-import logging
 import os
 import sys
 import time
@@ -43,30 +41,19 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from utils import pipeline  # noqa: E402
+from utils.parsers import parse_anno_file, parse_ind_file  # noqa: E402
+
+OUTPUT, log = pipeline.setup_step("step1_5")
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
-USE_R2 = os.environ.get('USE_R2', '').lower() in ('1', 'true', 'yes')
-JOB_ID = os.environ.get('JOB_ID', 'dev')
-LOCAL_OUTPUTS = os.environ.get('LOCAL_OUTPUTS', '').lower() in ('1', 'true', 'yes')
-# Suffix used for output and handoff paths; must match the value used in step 1.
-OUTPUT_LABEL = os.environ.get('OUTPUT_LABEL', 'rn')
-
-ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data" / "input_data"
-OUT1 = ROOT / "output" / f"step1_{OUTPUT_LABEL}"
-OUTPUT = ROOT / "output" / f"step1_5_{OUTPUT_LABEL}"
-OUTPUT.mkdir(parents=True, exist_ok=True)
-
-# Local AADR resolved lazily in main() — works for any version (v62, v66, ...).
-GENO_FILE: Path | None = None
-IND_FILE:  Path | None = None
-ANNO_FILE: Path | None = None
-
 # Bootstrap config
 N_BOOTSTRAP = int(os.environ.get('ADMIX_BOOTSTRAP', '200'))
-MIN_SNPS_PER_SOURCE = 50_000   # SNPs must be present in this many source individuals
+MIN_SNPS_PER_SOURCE = 50_000   # min SNPs with data in every source to attempt a fit
 
 # Source population manifest — patterns are substring-matched against group_id
 # from the AADR .anno file. Edit to add/remove sources.
@@ -140,31 +127,6 @@ SOURCES = {
 }
 
 # ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-7s  %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(OUTPUT / "step1_5.log", mode="w"),
-    ],
-)
-log = logging.getLogger(__name__)
-
-sys.path.insert(0, str(ROOT / "scripts"))
-# Defence-in-depth: scrub raw genotype patterns from log records (Step 5.1.1).
-from utils.log_redact import RedactGenotypesFilter  # noqa: E402
-for _h in logging.getLogger().handlers:
-    _h.addFilter(RedactGenotypesFilter())
-from utils.parsers import parse_ind_file, parse_anno_file, GenoFile
-if USE_R2:
-    from utils import r2_client
-    from utils.r2_geno import R2GenoFile
-
-
-# ---------------------------------------------------------------------------
 # Source-population resolution
 # ---------------------------------------------------------------------------
 
@@ -236,15 +198,15 @@ def compute_source_freqs(
         rows_u8 = rows.view(np.uint8)
 
         for si, src_name in enumerate(src_names):
-            cols = sources[src_name].geno_indices
-            sub = rows_u8[:, cols].astype(np.float32)
-            sub[sub == 3] = np.nan  # missing
-            # EIGENSTRAT PACKGENO encodes the count of the REFERENCE allele,
-            # but step 1's snp_overlap.dosage counts the ALT allele. Invert
-            # the source so both target and sources count the same allele:
-            #   source_alt_freq = 1 - mean(geno)/2
-            with np.errstate(invalid="ignore"):
-                freqs[si, chunk_start:chunk_end] = 1.0 - (np.nanmean(sub, axis=1) / 2.0)
+            sub = rows_u8[:, sources[src_name].geno_indices]
+            called = sub != 3
+            n_called = called.sum(axis=1)
+            # PACKGENO counts allele1 copies (0 = hom allele2), while step 1's
+            # dosage counts allele2 — so source allele2 freq = 1 - mean(geno)/2.
+            geno_sum = np.where(called, sub, 0).sum(axis=1, dtype=np.int64)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                freqs[si, chunk_start:chunk_end] = np.where(
+                    n_called > 0, 1.0 - geno_sum / (2.0 * n_called), np.nan)
 
         if (chunk_start // chunk_size) % 10 == 0:
             log.info("  chunk %d/%d  (%.0fs elapsed)",
@@ -260,6 +222,30 @@ def compute_source_freqs(
 # NNLS with sum-to-1 constraint
 # ---------------------------------------------------------------------------
 
+def _fit_gram(G: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """
+    Minimise  a'Ga - 2c'a  subject to a >= 0, sum(a) = 1.
+
+    This is ||A·a - b||² with the constant b'b dropped, where G = A'A and
+    c = A'b. Working on the k×k Gram matrix (k = number of sources) makes
+    each solve independent of the SNP count.
+    """
+    from scipy.optimize import minimize
+    k = G.shape[0]
+    result = minimize(
+        lambda a: a @ G @ a - 2.0 * c @ a,
+        x0=np.full(k, 1.0 / k),
+        jac=lambda a: 2.0 * (G @ a - c),
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * k,
+        constraints={"type": "eq", "fun": lambda x: x.sum() - 1.0},
+        options={"maxiter": 500, "ftol": 1e-10},
+    )
+    if not result.success:
+        log.warning("Optimiser did not converge: %s", result.message)
+    return np.clip(result.x, 0.0, 1.0)
+
+
 def fit_admixture(A: np.ndarray, b: np.ndarray) -> np.ndarray:
     """
     Solve: minimize ||A·α - b||²  subject to  α ≥ 0,  Σα = 1.
@@ -268,27 +254,8 @@ def fit_admixture(A: np.ndarray, b: np.ndarray) -> np.ndarray:
     b: (n_snps,)           target allele frequencies (modern individual)
     Returns α of length n_sources.
     """
-    from scipy.optimize import minimize
-    k = A.shape[1]
-
-    def loss(alpha):
-        return np.sum((A @ alpha - b) ** 2)
-
-    def loss_grad(alpha):
-        return 2.0 * A.T @ (A @ alpha - b)
-
-    result = minimize(
-        loss,
-        x0=np.full(k, 1.0 / k),
-        jac=loss_grad,
-        method="SLSQP",
-        bounds=[(0.0, 1.0)] * k,
-        constraints={"type": "eq", "fun": lambda x: x.sum() - 1.0},
-        options={"maxiter": 500, "ftol": 1e-8},
-    )
-    if not result.success:
-        log.warning("Optimiser did not converge: %s", result.message)
-    return np.clip(result.x, 0.0, 1.0)
+    A64 = A.astype(np.float64)
+    return _fit_gram(A64.T @ A64, A64.T @ b.astype(np.float64))
 
 
 def bootstrap_admixture(
@@ -300,19 +267,22 @@ def bootstrap_admixture(
 ) -> np.ndarray:
     """
     Block-bootstrap by chromosome. Returns (n_iter, n_sources) of fits.
+
+    The least-squares objective is additive over SNPs, so a resample's
+    Gram matrix is just the sum of its chromosomes' Gram matrices. We
+    precompute those once (22 small k×k matrices) instead of re-slicing and
+    multiplying the full (n_snps × k) matrix on every iteration.
     """
     rng = np.random.default_rng(seed)
     unique_chroms = np.unique(chroms)
-    n_chroms = len(unique_chroms)
-    k = A.shape[1]
+    A64, b64 = A.astype(np.float64), b.astype(np.float64)
+    grams = np.stack([A64[chroms == ch].T @ A64[chroms == ch] for ch in unique_chroms])
+    cross = np.stack([A64[chroms == ch].T @ b64[chroms == ch] for ch in unique_chroms])
 
-    out = np.zeros((n_iter, k), dtype=np.float32)
+    out = np.zeros((n_iter, A.shape[1]), dtype=np.float32)
     for i in range(n_iter):
-        picks = rng.choice(unique_chroms, size=n_chroms, replace=True)
-        # Build the resampled index by concatenating SNP indices for picked chroms
-        idx_list = [np.where(chroms == c)[0] for c in picks]
-        idx = np.concatenate(idx_list)
-        out[i] = fit_admixture(A[idx], b[idx])
+        picks = rng.choice(len(unique_chroms), size=len(unique_chroms), replace=True)
+        out[i] = _fit_gram(grams[picks].sum(axis=0), cross[picks].sum(axis=0))
         if (i + 1) % 50 == 0:
             log.info("  bootstrap %d/%d", i + 1, n_iter)
     return out
@@ -385,65 +355,26 @@ def write_report(
 # Main
 # ---------------------------------------------------------------------------
 
-def load_overlap(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Read snp_overlap.tsv → geno_indices, target dosages, chroms (autosomes only)."""
-    geno_idx = []
-    dosages = []
-    chroms = []
-    with open(path) as fh:
-        header = fh.readline().rstrip("\n").split("\t")
-        col = {name: i for i, name in enumerate(header)}
-        for line in fh:
-            parts = line.rstrip("\n").split("\t")
-            chrom = parts[col["chrom"]]
-            if chrom not in [str(i) for i in range(1, 23)]:
-                continue  # autosomes only
-            d = parts[col["dosage"]]
-            if d in ("", "-1", "NA"):
-                continue
-            geno_idx.append(int(parts[col["geno_index"]]))
-            dosages.append(int(d))
-            chroms.append(int(chrom))
-    return (
-        np.array(geno_idx, dtype=np.int32),
-        np.array(dosages, dtype=np.int8),
-        np.array(chroms, dtype=np.int8),
-    )
+def load_overlap() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Autosomal overlap SNPs with a called modern genotype:
+    geno_indices, target dosages, chroms (int)."""
+    idx, dos, chroms = pipeline.load_overlap()
+    keep = np.isin(chroms, list(pipeline.AUTOSOMES)) & (dos >= 0)
+    return idx[keep], dos[keep], chroms[keep].astype(np.int8)
 
 
 def main() -> None:
     t0 = time.time()
     log.info("=== Step 1.5 — Admixture Decomposition ===")
 
-    # Inputs
-    _tmp_files: list[Path] = []
-    if USE_R2:
-        log.info("R2 mode: downloading reference files for job %s", JOB_ID)
-        _ind_path  = r2_client.download_to_temp(r2_client.IND_KEY,  '.ind')
-        _anno_path = r2_client.download_to_temp(r2_client.ANNO_KEY, '.anno')
-        _tmp_files = [_ind_path, _anno_path]
-        if LOCAL_OUTPUTS:
-            _overlap_path = OUT1 / "snp_overlap.tsv"
-        else:
-            _overlap_path = r2_client.download_to_temp(
-                r2_client.output_key(JOB_ID, "snp_overlap.tsv"), ".tsv"
-            )
-            _tmp_files.append(_overlap_path)
-        geno = R2GenoFile.open(r2_client.GENO_KEY)
-    else:
-        from utils.parsers import resolve_local_aadr
-        _aadr = resolve_local_aadr(DATA)
-        global GENO_FILE, IND_FILE, ANNO_FILE
-        GENO_FILE, IND_FILE, ANNO_FILE = _aadr["geno"], _aadr["ind"], _aadr["anno"]
-        log.info("Local AADR resolved: %s", GENO_FILE.name)
-        _ind_path = IND_FILE
-        _anno_path = ANNO_FILE
-        _overlap_path = OUT1 / "snp_overlap.tsv"
-        geno = GenoFile.open(GENO_FILE)
+    log.info("AADR reference: %s", pipeline.describe_reference())
+    ref = pipeline.reference_paths("ind", "anno")
+    _ind_path, _anno_path = ref["ind"], ref["anno"]
+    geno = pipeline.open_geno()
 
     # Load overlap (target genotypes)
     log.info("Loading SNP overlap and target genotypes ...")
-    geno_indices, target_dosages, chroms = load_overlap(_overlap_path)
+    geno_indices, target_dosages, chroms = load_overlap()
     n_snps = len(geno_indices)
     log.info("Overlap: %d autosomal SNPs with valid target genotypes", n_snps)
     target_freqs = target_dosages.astype(np.float32) / 2.0  # [0, 1]
@@ -524,21 +455,7 @@ def main() -> None:
 
     geno.close()
 
-    # Upload to R2 unless LOCAL_OUTPUTS
-    if USE_R2 and not LOCAL_OUTPUTS:
-        for local_file in [json_path, report_path, cov_path]:
-            key = r2_client.output_key(JOB_ID, local_file.name)
-            r2_client.upload_file(local_file, key)
-            log.info("Uploaded %s → R2:%s", local_file.name, key)
-    elif LOCAL_OUTPUTS:
-        log.info("LOCAL_OUTPUTS=1 — skipping R2 upload, outputs remain in %s", OUTPUT)
-
-    if USE_R2:
-        for tmp in _tmp_files:
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
+    pipeline.publish([json_path, report_path, cov_path], log)
 
     log.info("=== Step 1.5 complete in %.1f seconds ===", time.time() - t0)
 

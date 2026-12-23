@@ -6,6 +6,7 @@ import type {
   JobRow,
 } from '@/types/api'
 import type { GeoJsonFeatureCollection, Report } from '@/types/report'
+import { getJobToken } from '@/lib/jobToken'
 
 const API_BASE_URL: string =
   import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8787'
@@ -17,6 +18,12 @@ class ApiError extends Error {
     this.name = 'ApiError'
     this.status = status
   }
+}
+
+/** Headers carrying the job access token, if we have one for this job. */
+function jobAuth(jobId: string): Record<string, string> {
+  const token = getJobToken(jobId)
+  return token ? { 'X-Job-Token': token } : {}
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -58,45 +65,31 @@ export const api = {
     }
   },
 
-  /**
-   * Flip the job from 'uploading' -> 'queued' after the PUT succeeds.
-   *
-   * TODO(backend): POST /jobs/:id/upload-complete route needed to flip
-   * 'uploading' -> 'queued'. This endpoint does NOT exist yet, so we catch a
-   * 404 and treat it as known-pending-backend-work rather than a hard failure.
-   */
+  /** POST /jobs/:id/upload-complete — flip 'uploading' -> 'queued' after the PUT. */
   async markUploadComplete(jobId: string): Promise<void> {
-    try {
-      await request<unknown>(`/jobs/${jobId}/upload-complete`, {
-        method: 'POST',
-      })
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
-        console.warn(
-          `[kinection] POST /jobs/${jobId}/upload-complete returned 404 — ` +
-            'backend route not implemented yet. Job will remain in ' +
-            "'uploading' until the backend lands this route.",
-        )
-        return
-      }
-      throw err
-    }
+    await request<unknown>(`/jobs/${jobId}/upload-complete`, {
+      method: 'POST',
+      headers: jobAuth(jobId),
+    })
   },
 
   /** GET /jobs/:id — current job row. */
   getJob(jobId: string): Promise<JobRow> {
-    return request<JobRow>(`/jobs/${jobId}`)
+    return request<JobRow>(`/jobs/${jobId}`, { headers: jobAuth(jobId) })
   },
 
   /** GET /jobs/:id/results/report.json (only when status === 'complete'). */
   getReport(jobId: string): Promise<Report> {
-    return request<Report>(`/jobs/${jobId}/results/report.json`)
+    return request<Report>(`/jobs/${jobId}/results/report.json`, {
+      headers: jobAuth(jobId),
+    })
   },
 
   /** GET /jobs/:id/results/map_data.geojson (only when status === 'complete'). */
   getMapData(jobId: string): Promise<GeoJsonFeatureCollection> {
     return request<GeoJsonFeatureCollection>(
       `/jobs/${jobId}/results/map_data.geojson`,
+      { headers: jobAuth(jobId) },
     )
   },
 
@@ -104,6 +97,7 @@ export const api = {
   deleteUpload(jobId: string): Promise<DeleteUploadResponse> {
     return request<DeleteUploadResponse>(`/jobs/${jobId}/upload`, {
       method: 'DELETE',
+      headers: jobAuth(jobId),
     })
   },
 

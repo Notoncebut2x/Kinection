@@ -114,7 +114,7 @@ mtDNA is similar: the AncestryDNA array covers ~190 mtDNA positions, enough for 
 
 ### Matching to ancients
 
-Once your haplogroup is known, the script searches the AADR annotation file for ancient individuals with the same lineage, ranked by how *deep* the shared branching point is (a match at a fine-grained sub-haplogroup is closer than a match only at the macro level). The best matches — individuals who share both Y and mtDNA with you — are flagged separately.
+Once your haplogroup is known, the script searches the AADR annotation file for ancient individuals with the same lineage, ranked by how *deep* the shared branching point is (a match at a fine-grained sub-haplogroup is closer than a match only at the macro level). The best matches — individuals who share both Y and mtDNA with you — are flagged separately. AADR records most ancient Y calls by their terminal SNP (`R-M269`); for matching, the pipeline uses the same call in ISOGG tree notation (`R1b1a1b`), which AADR also provides, because only tree notation can be compared branch by branch. Separately, the direct Y/mt sequence-distance tables are ranked by the 95% upper confidence bound of the distance rather than the raw value, so a sample matching at 0 of 10 sites doesn't outrank one matching at 0 of 500.
 
 ### What you get
 
@@ -156,9 +156,9 @@ You, on the other hand, are sequenced from saliva. Your genotypes are honestly d
 
 If we compare diploid-vs-haploid directly, an ancient "0" against your "1" looks like distance 0.5 — but it might really have been a 0 against your 0 (distance 0) or a 0 against your 2 (distance 1). The mid-value of 0.5 introduces a systematic bias.
 
-The fix: **pseudo-haploidise yourself**. At each heterozygous site, randomly draw one of your two alleles. Do this 10 times with different random seeds, average the distances. The result is a fair comparison between two pseudo-haploid representations.
+The approach: **pseudo-haploidise yourself**. At each heterozygous site, imagine randomly drawing one of your two alleles and comparing that against the ancient sample. Averaged over many draws, a het site differs from *any* ancient genotype by exactly ½, so the pipeline uses that exact value instead of drawing at random (ADR-0018). In practice het sites add roughly the same amount to every ancient individual's distance. That is why the absolute ASD values sit around 0.3, while the **ranking** (who is closer than whom) is driven by the homozygous sites and is the part that matters.
 
-See [ADR-0003](decisions/0003-pseudo-haploidisation.md) for the formal rationale.
+See [ADR-0003](decisions/0003-pseudo-haploidisation-strategy.md) for the formal rationale.
 
 ### Why per-individual then per-population
 
@@ -300,7 +300,7 @@ The pipeline emits a single `report.json` (schema_version 1.0) that the web app 
 
 **Top population / individual matches** — the ancient populations and individuals closest to you by **allele-sharing distance (ASD)** — the fraction of overlapping SNPs where your genotype differs from theirs, corrected for pseudo-haploidy. Lower is closer. For a European, expect ASD in the ~0.30–0.34 range; the *ranking* is what matters, not the absolute value. Each match carries date, locality, and coordinates (used for the map).
 
-**PCA** — where you fall relative to ancient population clusters. *(Computed in step 3, but not yet wired into `report.json`; the frontend shows a placeholder — a known gap.)*
+**PCA** — where you fall relative to ancient population clusters. The report plots you (star) among ~2,000 high-coverage ancient samples on the first two components; samples from your closest-matching populations are highlighted. Nearby points share genome-wide ancestry. Note that PC1 and PC2 together explain only a few percent of the variance, so treat the plot as a rough picture.
 
 **Anomalies** — automatic flags for things worth caution (very low overlap with a top match, conflicting haplogroup vs. autosomal signals, etc.).
 
